@@ -128,3 +128,81 @@ test('skips an incomplete embedded PNG while preserving the other image', () => 
   assert.ok(!result.markdown.includes('image2.png'));
   assert.ok(result.warnings.some(warning => warning.includes('Embedding 2')));
 });
+
+test('renders a recognized ruby pair and preserves the base when the reading selector is unknown', () => {
+  const control = [28, 0, 12, 0, 5, 0, 0x205, 0x200, 12, 0, 0, 31];
+  const field = (kind, selector, text) => [28, 1, 7, 0, kind, selector, 29,
+    ...Array.from(text, char => char.charCodeAt(0)), 30, 5, 0, 1, 31];
+  const input = selector => fixture(String.fromCharCode(
+    ...control, ...field(0, 3, '字'), ...field(1, selector, 'じ&'), 0x3002));
+  assert.equal(convertJtd(input(0x82)).markdown, '<ruby>字<rt>じ&#38;</rt></ruby>。\n');
+  assert.equal(convertJtd(input(0x83)).markdown, '字。\n');
+});
+
+test('does not absorb a following paragraph without a ruled-table header', () => {
+  const paragraph = tag => [28, 16, 17, 0, 0, 1, 39, 2, 3, 0, 81, 0, tag, 0, 17, 16, 31];
+  const cell = (left, right, label) => [28, 48, 12, 0, left, right, 255, 0, 12, 0, 48, 31, label.charCodeAt(0)];
+  const row = (tag, a, b) => [...paragraph(tag), ...cell(2, 54, a), ...cell(56, 106, b), 14];
+  const input = fixture(String.fromCharCode(...row(0x8f, 'A', 'B'), ...row(0x8f, 'C', 'D'),
+    ...row(0xffff, 'E', 'F')));
+  assert.match(convertJtd(input).markdown, /\| C \| D \|\n\nEF/);
+});
+
+test('keeps wraps in a ruled cell without adding Markdown table rows', () => {
+  const paragraph = [28, 16, 17, 0, 0, 1, 39, 2, 3, 0, 81, 0, 143, 0, 17, 16, 31];
+  const cell = (left, right, text) => [28, 48, 12, 0, left, right, 255, 0, 12, 0, 48, 31,
+    ...Array.from(text, char => char.charCodeAt(0))];
+  const row = (left, right) => [...paragraph, ...cell(2, 54, left), ...cell(56, 106, right), 14];
+  const input = fixture(String.fromCharCode(...row('見出し', '備考'), ...row('\n銀河\n\n鉄道\n', '\n')));
+  assert.equal(convertJtd(input).markdown, '| 見出し | 備考 |\n| --- | --- |\n| 銀河 鉄道 |  |\n');
+});
+
+test('joins consecutive declarations of the same ruled cell', () => {
+  const paragraph = [28, 16, 17, 0, 0, 1, 39, 2, 3, 0, 81, 0, 143, 0, 17, 16, 31];
+  const cell = (left, right, text) => [28, 48, 12, 0, left, right, 255, 0, 12, 0, 48, 31,
+    ...Array.from(text, char => char.charCodeAt(0))];
+  const input = fixture(String.fromCharCode(
+    ...paragraph, ...cell(2, 54, '見出し'), ...cell(56, 106, '備考'), 14,
+    ...paragraph, ...cell(2, 54, '続き\n'), ...cell(2, 54, 'あり'), ...cell(56, 106, '<字>&amp;|'), 14));
+  assert.equal(convertJtd(input).markdown, '| 見出し | 備考 |\n| --- | --- |\n| 続き あり | &lt;字&gt;&amp;amp;\\| |\n');
+});
+
+function qlstFixture(first, firstUnits, second, secondUnits) {
+  const header = Buffer.alloc(28);
+  header.write('QLSTV.01');
+  [2, firstUnits, 1, secondUnits, 2].forEach((value, index) => header.writeUInt32BE(value, 8 + 4 * index));
+  const parts = [header, first, second];
+  const stream = Buffer.alloc(20 + parts.length * (256 + 24));
+  stream.write('SsmgV.01');
+  stream.writeUInt32BE(parts.length, 8);
+  stream.writeUInt32BE(256, 12);
+  stream.writeUInt32BE(parts.length, 16);
+  for (const [id, part] of parts.entries()) {
+    part.copy(stream, 20 + id * 256);
+    const entry = 20 + 256 * parts.length + 24 * id;
+    [id, 0, part.length, 1, 1, id].forEach((value, i) => stream.writeUInt32BE(value, entry + i * 4));
+  }
+  const file = CFB.utils.cfb_new();
+  CFB.utils.cfb_add(file, '/DocumentText', stream);
+  return CFB.write(file, { type: 'buffer' });
+}
+
+test('reads QLST style events per piece and falls back to plain text for incomplete styles', () => {
+  const bold = Buffer.from('0041fe140484000000ff00', 'hex');
+  const plain = Buffer.from('00420000000001', 'hex');
+  assert.equal(convertJtd(qlstFixture(bold, 1, plain, 1)).markdown, '**A**B\n');
+  assert.equal(convertJtd(qlstFixture(bold, 1, plain.subarray(0, 2), 1)).markdown, 'AB\n');
+});
+
+test('preserves a ruby record and a supplementary character across QLST piece boundaries', () => {
+  const control = [28, 0, 12, 0, 5, 0, 0x205, 0x200, 12, 0, 0, 31];
+  const base = [28, 1, 7, 0, 0, 3, 29, 0xd842, 0xdfb7, 30, 5, 0, 1, 31];
+  const reading = [28, 1, 7, 0, 1, 0x82, 29, 0x3088, 0x3057, 30, 5, 0, 1, 31];
+  const units = [...control, ...base, ...reading, 0x3002];
+  const encode = words => Buffer.from(words.flatMap(word => [word >>> 8, word & 255]));
+  for (const boundary of [4, control.length + 8]) {
+    const input = qlstFixture(encode(units.slice(0, boundary)), boundary,
+      encode(units.slice(boundary)), units.length - boundary);
+    assert.equal(convertJtd(input).markdown, '<ruby>𠮷<rt>よし</rt></ruby>。\n');
+  }
+});
