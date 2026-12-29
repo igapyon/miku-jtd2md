@@ -43,3 +43,45 @@ test('stdout and --out agree, with diagnostics and summary routed separately', t
   assert.equal(cli(input, '--out', output, '--front-matter', 'exclude').status, 1);
   assert.equal(readFileSync(output, 'utf8'), standard.stdout);
 });
+
+test('exports images and a manifest with links relative to the Markdown file', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'jtd-assets-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const source = 'tests/fixtures/jtd/word-image-alt-text-basic-02.jtd';
+  const assets = join(dir, 'images (export)');
+  const output = join(dir, 'doc', 'result.md');
+  const result = cli(source, '--out', output, '--assets-dir', assets);
+  assert.equal(result.status, 0, result.stderr);
+  const markdown = readFileSync(output, 'utf8');
+  const manifestPath = join(assets, 'manifest.json');
+  const saved = readFileSync(manifestPath, 'utf8');
+  const manifest = JSON.parse(saved);
+  assert.equal(manifest.version, 1);
+  assert.deepEqual(manifest.assets.map(asset => [asset.path, asset.mediaType]), [
+    ['image1.jpg', 'image/jpeg'],
+    ['image2.png', 'image/png'],
+  ]);
+  for (const asset of manifest.assets) {
+    assert.equal(readFileSync(join(assets, asset.path)).length, asset.size);
+    assert.ok(markdown.includes(`![](../images%20%28export%29/${asset.path})`));
+  }
+  assert.equal(cli(source, '--assets-dir', assets).status, 1);
+  assert.equal(readFileSync(manifestPath, 'utf8'), saved);
+});
+
+test('rolls back new image and Markdown outputs when a summary path already exists', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'jtd-rollback-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const report = join(dir, 'summary.txt');
+  assert.equal(cli(input, '--summary-out', report).status, 0);
+  const saved = readFileSync(report, 'utf8');
+  const source = 'tests/fixtures/jtd/word-image-alt-text-basic-02.jtd';
+  const assets = join(dir, 'assets');
+  const output = join(dir, 'result.md');
+  const failed = cli(source, '--assets-dir', assets, '--out', output, '--summary-out', report);
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /EEXIST/);
+  assert.equal(readFileSync(report, 'utf8'), saved);
+  const retried = cli(source, '--assets-dir', assets, '--out', output);
+  assert.equal(retried.status, 0, retried.stderr);
+});
