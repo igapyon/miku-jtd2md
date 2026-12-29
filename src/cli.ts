@@ -15,16 +15,17 @@ CONTRACT
   Read one local JTD document (up to 64 MiB).
   Write UTF-8 Markdown to stdout by default. Warnings and errors go to stderr.
   Use --out to save Markdown to a file. --summary adds text to stdout.
+  When --out is omitted, --summary mixes summary text with Markdown.
   Parent directories are created. Existing files are protected.
 
 OPTIONS
-  --out <file>  Write Markdown to a new file.
+  --out <file>          Write Markdown to a new file.
   --front-matter <mode>  include (default) or exclude YAML metadata.
   --summary             Print counts and warnings to stdout.
   --summary-out <file>  Write the summary to a new file.
-  --verbose     Report input, output and elapsed time to stderr.
-  --version     Show product name and version. Use alone.
-  --help        Show this help. Use alone.
+  --verbose             Report input, output and elapsed time to stderr.
+  --version             Show product name and version. Use alone.
+  --help                Show this help. Use alone.
 
 OUTPUTS
   Extracted text and paragraphs. Complete text box grids become Markdown
