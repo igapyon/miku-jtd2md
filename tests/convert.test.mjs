@@ -206,3 +206,36 @@ test('preserves a ruby record and a supplementary character across QLST piece bo
     assert.equal(convertJtd(input).markdown, '<ruby>𠮷<rt>よし</rt></ruby>。\n');
   }
 });
+
+test('recognizes extended ruled row headers and stops before the next paragraph', () => {
+  const header = [28, 16, 13, 0, 143, 5, 60, 0, 0, 0, 0, 65535, 0, 13, 0, 16, 31];
+  header[2] = header[13] = header.length;
+  const cell = (left, right, code) => [28, 48, 12, 0, left, right, 255, 0, 12, 0, 48, 31, code];
+  const row = (a, b) => [...header, ...cell(2, 20, a), ...cell(22, 58, b), 14];
+  const input = fixture(String.fromCharCode(...row(65, 66), ...row(67, 68), 69));
+  assert.equal(convertJtd(input).markdown, '| A | B |\n| --- | --- |\n| C | D |\n\nE\n');
+});
+
+test('reconstructs extended ruled rows with different gaps and omitted cells', () => {
+  const paragraph = prefix => {
+    const units = [28, 16, 0, 0, ...prefix, 143, 5, 40, 0, 0, 0, 0, 65535, 0, 0, 0, 16, 31];
+    units[2] = units[units.length - 4] = units.length;
+    return units;
+  };
+  const cell = (left, right, code) => [28, 48, 12, 0, left, right, 255, 0, 12, 0, 48, 31, code];
+  const input = fixture(String.fromCharCode(
+    ...paragraph([]), ...cell(0, 8, 65), ...cell(12, 20, 66), ...cell(22, 28, 67), ...cell(30, 40, 68), 14,
+    ...paragraph([42, 4, 0, 1, 0, 45]), ...cell(0, 8, 69), ...cell(30, 40, 70), 14,
+    ...paragraph([32, 4, 2, 0, 2, 0]), ...cell(0, 8, 71), ...cell(30, 40, 72), 14,
+    ...paragraph([42, 6, 0, 2, 0, 100, 0, 102]), ...cell(0, 8, 73), ...cell(30, 40, 74), 14));
+  assert.equal(convertJtd(input).markdown, '| A | B | C | D |\n| --- | --- | --- | --- |\n| E |  |  | F |\n| G |  |  | H |\n| I |  |  | J |\n');
+});
+
+test('warns for an unrendered multi-cell row but not a full-width ruled heading', () => {
+  const header = [28, 16, 17, 0, 143, 5, 40, 0, 0, 0, 0, 65535, 0, 17, 0, 16, 31];
+  const cell = (left, right, code) => [28, 48, 12, 0, left, right, 255, 0, 12, 0, 48, 31, code];
+  const warned = units => convertJtd(fixture(String.fromCharCode(...units))).warnings
+    .some(warning => warning.includes('ruled table cells'));
+  assert.equal(warned([...header, ...cell(0, 40, 65), 14]), false);
+  assert.equal(warned([...header, ...cell(0, 18, 65), ...cell(20, 40, 66), 14]), true);
+});

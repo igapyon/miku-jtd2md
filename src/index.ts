@@ -26,6 +26,7 @@ export function convertJtd(input: Uint8Array, options?: { imagePath?: (image: Jt
     styles: readCharacterStyles(parts, words.length),
     imagePaths,
     notes: readNotes(file),
+    warnings,
     table,
   }) + appended;
   return { markdown, warnings, images };

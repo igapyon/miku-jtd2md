@@ -2,7 +2,7 @@ import { escapeMarkdownText } from './markdown-text.js';
 import { isTextFieldEnd, readCommentReference, readParagraphAttributes, readRuby, readVisibilityChange } from './text-records.js';
 import { isHyperlinkStart, readHyperlink } from './hyperlink.js';
 import { isEmbeddedReference } from './embedded-reference.js';
-import { isRuledParagraph, readRuledTable } from './ruled-table.js';
+import { isRuledCell, isRuledParagraph, readRuledTable, standaloneRuledLineCell } from './ruled-table.js';
 
 function styleTags(flags: number): string[] {
   if (!(flags & 0x80000000)) return [];
@@ -22,6 +22,7 @@ function escapeRubyText(text: string): string {
 
 interface RenderOptions {
   escapeMarkdown?: boolean;
+  warnings?: string[];
   styles?: readonly number[];
   imagePaths?: ReadonlyMap<number, string>;
   notes?: ReadonlyMap<number, string>;
@@ -37,11 +38,13 @@ export function renderPlainText(words: number[]): string {
 }
 
 function renderText(words: number[], {
-  escapeMarkdown = true, styles, imagePaths, notes, table,
+  escapeMarkdown = true, styles, imagePaths, notes, table, warnings,
 }: RenderOptions): string {
   let out = '', hide = false;
   let prefix = '';
   let linkPending = false;
+  let hasUnrenderedRuledCell = false;
+  let standaloneCell: number | undefined;
   const usedNotes = new Map<number, string>();
   let openTags: string[] = [];
   function flushPrefix() {
@@ -124,7 +127,11 @@ function renderText(words: number[], {
           continue;
         }
       }
+      if (escapeMarkdown && isRuledCell(words, i) && i !== standaloneCell) {
+        hasUnrenderedRuledCell = true;
+      }
       if (escapeMarkdown && cls === 0x10) {
+        standaloneCell = standaloneRuledLineCell(words, i);
         linkPending = false;
         const { style, listType, level } = readParagraphAttributes(words, i, i + len - 4);
         prefix = listType >= 0 && listType <= 2 && level > 0 && level <= 10
@@ -159,6 +166,9 @@ function renderText(words: number[], {
   }
   closeStyles();
   if (!escapeMarkdown) return out.replace(/\r/g, '').replace(/\n*$/, '') + '\n';
+  if (hasUnrenderedRuledCell) {
+    warnings?.push('Some ruled table cells were emitted as text; check table structure and reading order.');
+  }
   return renderBlocks(out, usedNotes);
 }
 
