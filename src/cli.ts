@@ -29,13 +29,15 @@ OPTIONS
   --help                Show this help. Use alone.
 
 OUTPUTS
-  Extracted text and paragraphs. Complete text box grids become Markdown
-  tables at the end of the document. Merged cells use ←M← and ↑M↑.
-  Extraction is experimental. Formatting, images and layout may be lost.
+  Markdown with YAML metadata by default. Supported tables are placed
+  at their detected position, or appended when the position is unknown.
+  With --assets-dir, supported JPEG and PNG images are exported with a
+  manifest. Links are relative to --out, or to the current directory for
+  stdout. Extraction is experimental. Check the result against the source.
 
 EXAMPLES
   miku-jtd2md sample.jtd
-  miku-jtd2md sample.jtd --out results/sample.md --verbose
+  miku-jtd2md sample.jtd --out results/sample.md --assets-dir results/assets
   miku-jtd2md sample.jtd --front-matter exclude --summary-out report.txt
 
 EXIT CODES
