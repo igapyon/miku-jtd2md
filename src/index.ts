@@ -69,16 +69,88 @@ function styleTags(flags: number): string[] {
   return tags;
 }
 
-function render(words: number[], escapeMarkdown = true, styles?: number[]): string {
+function readRuledTable(words: number[], start: number): { end: number; markdown: string } | undefined {
+  const rows: { left: number; right: number; text: string }[][] = [];
+  let cursor = start;
+  while (words[cursor] === 0x1c && words[cursor + 1] === 0x10) {
+    const length = words[cursor + 2];
+    if (!(length >= 13 && words[cursor + length - 1] === 0x1f)) break;
+    let p = cursor + length;
+    const cells: typeof rows[number] = [];
+    while (words[p] === 0x1c && words[p + 1] === 0x30 && words[p + 2] === 12 &&
+           words[p + 6] === 0xff && words[p + 11] === 0x1f) {
+      const left = words[p + 4], right = words[p + 5];
+      const textStart = p + 12;
+      p = textStart;
+      while (words[p] >= 0x20) p++;
+      if (left >= right || (cells.length && left !== cells.at(-1)!.right + 2)) return;
+      const text = Buffer.from(words.slice(textStart, p).flatMap(word => [word & 255, word >>> 8])).toString('utf16le');
+      cells.push({ left, right, text });
+    }
+    if (!cells.length || words[p] !== 14) break;
+    rows.push(cells);
+    cursor = p + 1;
+  }
+  if (rows.length < 2) return;
+  const starts = [...new Set(rows.flatMap(row => row.map(cell => cell.left)))].sort((a, b) => a - b);
+  const end = rows[0].at(-1)!.right;
+  if (starts.length < 2 || starts.length > 64 ||
+      rows.some(row => row[0].left !== starts[0] || row.at(-1)!.right !== end)) return;
+  const lines: string[] = [];
+  for (const row of rows) {
+    const columns: string[] = [];
+    for (const cell of row) {
+      if (starts[columns.length] !== cell.left) return;
+      columns.push(cell.text.replace(/[\\|`*_\[\]~<>]/g, '\\$&'));
+      while (starts[columns.length] < cell.right) columns.push('←M←');
+      if (cell.right !== (starts[columns.length] === undefined ? end : starts[columns.length] - 2)) return;
+    }
+    lines.push(`| ${columns.join(' | ')} |`);
+  }
+  lines.splice(1, 0, `| ${starts.map(() => '---').join(' | ')} |`);
+  return { end: cursor, markdown: lines.join('\n') };
+}
+
+function isEmbeddedReference(words: number[], i: number): boolean {
+  return words[i] === 0x1c && words[i+1] === 0 && words[i+2] === 14 &&
+    words[i+4] === 0x30 && words[i+5] === 0xffff && words[i+6] === 0x507 &&
+    words[i+7] === 0x12 && words[i+13] === 0x1f;
+}
+
+function render(words: number[], escapeMarkdown = true, styles?: number[], imagePaths?: Map<number, string>, notes?: Map<number, string>, table?: { offset: number; markdown: string }): string {
   let out = '', hide = false;
   let prefix = '';
   let linkPending = false;
+  const usedNotes = new Set<number>();
   let openTags: string[] = [];
   function closeStyles() { for (const tag of openTags.reverse()) out += `\u0003</${tag}>\u0004`; openTags = []; }
   for(let i=0;i<words.length;i++) {
     const c=words[i];
     if(c===0x1c) {
       const cls=words[i+1], len=words[i+2];
+      if (cls === 0 && len === 13 && words[i+4] === 0x19 && words[i+6] === 0x107 &&
+          words[i+7] === 0x51 && words[i+12] === 0x1f) {
+        const id = words[i+8];
+        const marker = i + len;
+        if (notes?.has(id) && words.slice(marker, marker + 13).join(',') ===
+            '28,1,7,0,0,1,29,8251,30,5,0,1,31') {
+          closeStyles();
+          usedNotes.add(id);
+          out += `\u0005[^comment-${id + 1}]\u0006`;
+          i = marker + 12;
+          continue;
+        }
+      }
+      if (table?.offset === i) {
+        closeStyles();
+        out += `\n\u0005${table.markdown.trimEnd().replaceAll('\n', '\u0007')}\u0006\n`;
+      } else if (escapeMarkdown && isEmbeddedReference(words, i)) {
+        const path = imagePaths?.get(words[i+8]);
+        if (path) {
+          closeStyles();
+          out += `\u0005![](${path})\u0006`;
+        }
+      }
       if (escapeMarkdown && cls === 0 && len === 12 && words[i+4] === 0x48 && words[i+6] === 0x325) linkPending = true;
       if (escapeMarkdown && linkPending && cls === 1 && len === 7 && words[i+4] === 0 && words[i+5] === 1) {
         const fields: string[] = [];
@@ -110,6 +182,16 @@ function render(words: number[], escapeMarkdown = true, styles?: number[]): stri
       }
       if(cls===1 && len===7 && words[i+6]===0x1d) { hide = words[i+4]===1; i+=6; continue; }
       if(!len || i+len>words.length || words[i+len-1]!==0x1f) throw new Error('Unsupported or malformed text record');
+      if (escapeMarkdown && cls === 0x10 && words[i+5] === 1 && words[i+7] === 2 &&
+          words[i+8] === 3 && words[i+12] === 0x8f) {
+        const table = readRuledTable(words, i);
+        if (table) {
+          closeStyles();
+          out += `\n\u0005${table.markdown.replaceAll('\n', '\u0007')}\u0006\n`;
+          i = table.end - 1;
+          continue;
+        }
+      }
       if (escapeMarkdown && cls === 0x10) {
         linkPending = false;
         let style = -1, listType = -1, level = 0;
@@ -168,7 +250,10 @@ function render(words: number[], escapeMarkdown = true, styles?: number[]): stri
       previousList = list;
     }
   }
-  return result.join('\n') + '\n';
+  if (usedNotes.size) {
+    result.push('', ...Array.from(usedNotes, id => `[^comment-${id + 1}]: ${notes!.get(id)}`));
+  }
+  return result.join('\n').replaceAll('\u0007', '\n') + '\n';
 }
 interface TextFrame {
   x: number;
@@ -241,7 +326,53 @@ function renderBoxGrid(texts: string[], frames: TextFrame[]): string | undefined
   lines.splice(1, 0, `| ${rows[0].map(() => '---').join(' | ')} |`);
   return lines.join('\n') + '\n';
 }
-export function convertJtd(input: Uint8Array): { markdown: string; warnings: string[] } {
+function readNotes(file: ReturnType<typeof CFB.read>): Map<number, string> {
+  const notes = new Map<number, string>();
+  const stream = CFB.find(file, '/Note')?.content;
+  if (!stream) return notes;
+  const bytes = Buffer.from(stream);
+  if (bytes.length < 10 || u32(bytes, 0) !== 0x00020002) return notes;
+  const count = bytes.readUInt16BE(8);
+  let offset = 10;
+  for (let index = 0; index < count && offset + 154 <= bytes.length; index++) {
+    const id = bytes.readUInt16BE(offset);
+    const end = offset + 6 + u32(bytes, offset + 2);
+    const textStart = offset + 154;
+    if (end < textStart || end > bytes.length) break;
+    // The imported Note record stores UTF-16LE text after its fixed metadata.
+    const units = u32(bytes, offset + 149);
+    if (u32(bytes, offset + 141) === 0xe3 && u32(bytes, offset + 145) === 45 && units <= (end - textStart) / 2) {
+      const text = bytes.toString('utf16le', textStart, textStart + units * 2)
+        .replace(/\r\n?/g, '\n').trim()
+        .replace(/[\u0000-\u0009\u000b-\u001f]/g, '')
+        .replace(/[\\`*_\[\]<>]/g, '\\$&').replace(/\n/g, '\n    ');
+      if (text) notes.set(id, text);
+    }
+    offset = end;
+  }
+  return notes;
+}
+
+export interface JtdImage { index: number; extension: string; data: Uint8Array; }
+
+const IMAGE_FORMATS = [
+  { extension: 'jpg', start: Buffer.from('ffd8ff', 'hex'), end: Buffer.from('ffd9', 'hex') },
+  { extension: 'png', start: Buffer.from('89504e470d0a1a0a', 'hex'), end: Buffer.from('0000000049454e44ae426082', 'hex') },
+];
+
+function readEmbeddedImage(index: number, bytes: Buffer): JtdImage | undefined {
+  for (const format of IMAGE_FORMATS) {
+    const offset = bytes.indexOf(format.start, 4);
+    if (offset === -1) continue;
+    const length = bytes.readUInt32LE(offset - 4);
+    if (length < format.start.length + format.end.length || length > bytes.length - offset) continue;
+    const end = offset + length;
+    if (!bytes.subarray(end - format.end.length, end).equals(format.end)) continue;
+    return { index, extension: format.extension, data: bytes.subarray(offset, end) };
+  }
+}
+
+export function convertJtd(input: Uint8Array, options?: { imagePath?: (image: JtdImage) => string }): { markdown: string; warnings: string[]; images: JtdImage[] } {
   if (input.byteLength > MAX_INPUT) throw new Error('Input exceeds 64 MiB limit');
   let file: ReturnType<typeof CFB.read>;
   try { file=CFB.read(Buffer.from(input),{type:'buffer'}); } catch { throw new Error('Invalid or unsupported compound file'); }
@@ -249,22 +380,51 @@ export function convertJtd(input: Uint8Array): { markdown: string; warnings: str
   if(!entry?.content) throw new Error('DocumentText stream not found; compressed or unsupported JTD');
   const parts = unpack(Buffer.from(entry.content));
   const words = textUnits(parts);
-  let markdown = render(words, true, readCharacterStyles(parts, words.length));
+  const images: JtdImage[] = [];
+  const imagePaths = new Map<number, string>();
   const warnings = ['Experimental extraction: formatting, tables, images and other elements may be missing.'];
+  if (options?.imagePath) {
+    const candidates = file.FullPaths.flatMap((path, position) => {
+      const match = /^[^/]+\/EmbedItems\/Embedding ([1-9]\d*)\/Contents$/i.exec(path);
+      const entry = file.FileIndex[position];
+      const index = match ? Number(match[1]) - 1 : -1;
+      return Number.isSafeInteger(index) && index >= 0 && entry?.type === 2 && entry.content
+        ? [{ index, bytes: Buffer.from(entry.content) }] : [];
+    }).sort((left, right) => left.index - right.index);
+    for (const { index, bytes } of candidates) {
+      const image = readEmbeddedImage(index, bytes);
+      if (!image) {
+        warnings.push(`Embedding ${index + 1} has an unsupported or incomplete image payload.`);
+        continue;
+      }
+      images.push(image);
+      imagePaths.set(index, options.imagePath(image));
+    }
+  }
+  let appended = '';
+  let table: { offset: number; markdown: string } | undefined;
   try {
     const boxes = extractBoxTexts(file);
     if (boxes.some(Boolean)) {
       const grid = renderBoxGrid(boxes, readTextFrames(file));
       if (grid) {
-        markdown += '\n' + grid;
+        const references = words.flatMap((_, i) => isEmbeddedReference(words, i) ? [i] : []);
+        const offset = references[0];
+        if (references.length === 1 && words[offset+8] === 0 && words[offset+9] === 0 &&
+            !CFB.find(file, '/EmbedItems/EmbeddingInfo')) {
+          table = { offset, markdown: grid };
+        } else {
+          appended = '\n' + grid;
+        }
         warnings.push('A text box grid was rendered as a table based on geometry; check its position and structure.');
       } else {
-        markdown += '\n' + boxes.filter(Boolean).map(text => text.replace(/([\\`*_\[\]<>])/g, '\\$1')).join('\n\n') + '\n';
+        appended = '\n' + boxes.filter(Boolean).map(text => text.replace(/([\\`*_\[\]<>])/g, '\\$1')).join('\n\n') + '\n';
         warnings.push('Text boxes are appended in storage order; their original position and table structure are not preserved.');
       }
     }
   } catch {
     warnings.push('Text boxes could not be extracted and may be missing.');
   }
-  return { markdown, warnings };
+  const markdown = render(words, true, readCharacterStyles(parts, words.length), imagePaths, readNotes(file), table) + appended;
+  return { markdown, warnings, images };
 }

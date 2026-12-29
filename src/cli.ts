@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { basename, dirname, resolve } from 'node:path';
+import { mkdir, open, readFile, rmdir, unlink } from 'node:fs/promises';
+import { basename, dirname, resolve, relative, sep } from 'node:path';
 import { parseArgs } from 'node:util';
-import { convertJtd } from './index.js';
+import { convertJtd, type JtdImage } from './index.js';
 
 const help = `miku-jtd2md - local-first Ichitaro JTD to Markdown converter
 
@@ -20,6 +20,7 @@ CONTRACT
 
 OPTIONS
   --out <file>          Write Markdown to a new file.
+  --assets-dir <dir>    Export embedded images and manifest.json to a new directory.
   --front-matter <mode>  include (default) or exclude YAML metadata.
   --summary             Print counts and warnings to stdout.
   --summary-out <file>  Write the summary to a new file.
@@ -50,6 +51,7 @@ function parseCommand(args: string[]) {
       allowPositionals: true,
       options: {
         out: { type: 'string', multiple: true },
+        'assets-dir': { type: 'string', multiple: true },
         'front-matter': { type: 'string', default: 'include' },
         summary: { type: 'boolean' },
         'summary-out': { type: 'string', multiple: true },
@@ -72,7 +74,8 @@ function parseCommand(args: string[]) {
       }
       paths.add(resolve(files[0]));
     }
-    return { input, output: values.out?.[0], summaryPath: values['summary-out']?.[0],
+    if (values['assets-dir'] && (values['assets-dir'].length !== 1 || !values['assets-dir'][0])) throw new UsageError('Specify --assets-dir once.');
+    return { input, output: values.out?.[0], assetsDir: values['assets-dir']?.[0], summaryPath: values['summary-out']?.[0],
       summary: values.summary, verbose: values.verbose, mode };
   } catch (error) {
     if (error instanceof TypeError) throw new UsageError(error.message);
@@ -80,9 +83,8 @@ function parseCommand(args: string[]) {
   }
 }
 
-async function writeNewFile(path: string, content: string) {
-  await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, content, { flag: 'wx' });
+function imageFilename(image: JtdImage): string {
+  return `image${image.index + 1}.${image.extension}`;
 }
 
 async function main(args: string[]) {
@@ -96,10 +98,17 @@ async function main(args: string[]) {
     return;
   }
 
-  const { input, output, summaryPath, summary, verbose, mode } = parseCommand(args);
+  const { input, output, assetsDir, summaryPath, summary, verbose, mode } = parseCommand(args);
   const start = performance.now();
   if (verbose) console.error('verbose: reading', input);
-  const result = convertJtd(await readFile(input));
+  const result = convertJtd(await readFile(input), assetsDir ? {
+    imagePath: image => {
+      const target = resolve(assetsDir, imageFilename(image));
+      return relative(output ? dirname(resolve(output)) : process.cwd(), target).split(sep)
+        .map(segment => encodeURIComponent(segment).replace(/[()]/g, char => char === '(' ? '%28' : '%29'))
+        .join('/');
+    },
+  } : undefined);
   const metadata = [
     '---', 'title: ' + JSON.stringify(basename(input)), 'type: converted',
     'conversion:', '  tool: ' + pkg.name, '  version: ' + JSON.stringify(pkg.version),
@@ -113,9 +122,47 @@ async function main(args: string[]) {
     '',
   ].join('\n');
 
-  if (output) await writeNewFile(output, markdown);
-  else process.stdout.write(markdown);
-  if (summaryPath) await writeNewFile(summaryPath, report);
+  const createdFiles: string[] = [];
+  let createdAssetsDir: string | undefined;
+  async function writeNewFile(path: string, content: string | Uint8Array) {
+    await mkdir(dirname(path), { recursive: true });
+    const file = await open(path, 'wx');
+    createdFiles.push(path);
+    try {
+      await file.writeFile(content);
+    } finally {
+      await file.close();
+    }
+  }
+
+  try {
+    if (assetsDir) {
+      await mkdir(dirname(resolve(assetsDir)), { recursive: true });
+      await mkdir(assetsDir);
+      createdAssetsDir = assetsDir;
+      const assets = result.images.map(image => ({
+        kind: 'image',
+        sourcePath: `EmbedItems/Embedding ${image.index + 1}/Contents`,
+        path: imageFilename(image),
+        mediaType: image.extension === 'jpg' ? 'image/jpeg' : 'image/png',
+        size: image.data.byteLength,
+      }));
+      for (const image of result.images) {
+        await writeNewFile(resolve(assetsDir, imageFilename(image)), image.data);
+      }
+      await writeNewFile(resolve(assetsDir, 'manifest.json'), JSON.stringify({ version: 1, assets }, null, 2) + '\n');
+    }
+    if (output) await writeNewFile(output, markdown);
+    if (summaryPath) await writeNewFile(summaryPath, report);
+  } catch (error) {
+    const cleanup = await Promise.allSettled(createdFiles.map(path => unlink(path)));
+    if (createdAssetsDir) cleanup.push(...await Promise.allSettled([rmdir(createdAssetsDir)]));
+    for (const result of cleanup) {
+      if (result.status === 'rejected') console.error('Cleanup failed:', result.reason.message);
+    }
+    throw error;
+  }
+  if (!output) process.stdout.write(markdown);
   if (summary) process.stdout.write(report);
   for (const warning of result.warnings) console.error('Warning:', warning);
   if (verbose) {
