@@ -13,7 +13,7 @@ USAGE
 
 CONTRACT
   Read one local JTD document (up to 64 MiB).
-  Write UTF-8 Markdown to stdout by default. Warnings and errors go to stderr.
+  Write UTF-8 Markdown to stdout by default. Notices, warnings and errors go to stderr.
   Use --out to save Markdown to a file. --summary adds text to stdout.
   When --out is omitted, --summary mixes summary text with Markdown.
   Parent directories are created. Existing files are protected.
@@ -62,11 +62,12 @@ async function main(args: string[]) {
     imagePath: image => imageMarkdownPath(image, assetsDir, output),
   } : undefined);
   const markdown = mode === 'include' ? addFrontMatter(result.markdown, input, pkg) : result.markdown;
-  const report = formatSummary(markdown, result.warnings);
+  const report = formatSummary(markdown, result.warnings, result.notices);
 
   await writeOutputFiles({ assetsDir, output, summaryPath, markdown, report, images: result.images });
   if (!output) process.stdout.write(markdown);
   if (summary) process.stdout.write(report);
+  for (const notice of result.notices) console.error('Notice:', notice);
   for (const warning of result.warnings) console.error('Warning:', warning);
   if (verbose) {
     console.error('verbose: wrote', output ?? 'stdout', 'in', Math.round(performance.now() - start), 'ms');
