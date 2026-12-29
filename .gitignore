@@ -1,0 +1,7 @@
+node_modules/
+dist/
+bundle/
+.DS_Store
+.codex/skills/
+workplace/*
+!workplace/.gitkeep
