@@ -19,7 +19,7 @@ export function convertJtd(input: Uint8Array, options?: { imagePath?: (image: Jt
   const parts = unpack(Buffer.from(entry.content));
   const words = textUnits(parts);
   const warnings: string[] = [];
-  const notices = ['Experimental extraction: formatting, tables, images and other elements may be missing.'];
+  const notices: string[] = [];
   const { images, imagePaths } = options?.imagePath
     ? extractImages(file, image => options.imagePath!(image), warnings)
     : { images: [], imagePaths: new Map<number, string>() };
