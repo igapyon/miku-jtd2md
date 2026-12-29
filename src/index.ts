@@ -29,8 +29,22 @@ function textUnits(parts: Buffer[]): number[] {
 }
 function readCharacterStyles(parts: Buffer[], wordCount: number): number[] | undefined {
   const source = parts[0];
-  if (!signature(source, 'TextV.01')) return;
-  let offset = 12 + wordCount * 2;
+  if (signature(source, 'TextV.01')) return readPieceStyles(source, 12, wordCount);
+  if (!signature(source, 'QLSTV.01')) return;
+  const styles: number[] = [];
+  const count = u32(source, 8);
+  for (let i = 0; i < count; i++) {
+    const size = u32(source, 12 + i * 8);
+    const piece = parts[u32(source, 16 + i * 8)];
+    const pieceStyles = readPieceStyles(piece, 0, size);
+    if (!pieceStyles) return;
+    for (const flags of pieceStyles) styles.push(flags);
+  }
+  return styles.length === wordCount ? styles : undefined;
+}
+
+function readPieceStyles(source: Buffer, textOffset: number, wordCount: number): number[] | undefined {
+  let offset = textOffset + wordCount * 2;
   const styles: number[] = [];
   let flags = 0;
   while (offset < source.length && styles.length < wordCount) {
@@ -69,22 +83,40 @@ function styleTags(flags: number): string[] {
   return tags;
 }
 
+function isRuledParagraph(words: number[], offset: number): boolean {
+  const length = words[offset+2];
+  return words[offset] === 0x1c && words[offset+1] === 0x10 && length >= 17 &&
+    words[offset+5] === 1 && words[offset+7] === 2 && words[offset+8] === 3 &&
+    words[offset+12] === 0x8f && words[offset+length-1] === 0x1f;
+}
+
+function escapeTableCell(text: string): string {
+  return text
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/([\\|`*_\[\]~])/g, '\\$1').replace(/\n/g, '<br>');
+}
+
 function readRuledTable(words: number[], start: number): { end: number; markdown: string } | undefined {
   const rows: { left: number; right: number; text: string }[][] = [];
   let cursor = start;
-  while (words[cursor] === 0x1c && words[cursor + 1] === 0x10) {
-    const length = words[cursor + 2];
-    if (!(length >= 13 && words[cursor + length - 1] === 0x1f)) break;
-    let p = cursor + length;
+  while (isRuledParagraph(words, cursor)) {
+    let p = cursor + words[cursor + 2];
     const cells: typeof rows[number] = [];
     while (words[p] === 0x1c && words[p + 1] === 0x30 && words[p + 2] === 12 &&
            words[p + 6] === 0xff && words[p + 11] === 0x1f) {
       const left = words[p + 4], right = words[p + 5];
       const textStart = p + 12;
       p = textStart;
-      while (words[p] >= 0x20) p++;
-      if (left >= right || (cells.length && left !== cells.at(-1)!.right + 2)) return;
+      // Within a ruled cell, LF is a wrap. The row still requires a 0x0e terminator.
+      while (words[p] >= 0x20 || words[p] === 0x0a) p++;
+      if (left >= right) return;
       const text = Buffer.from(words.slice(textStart, p).flatMap(word => [word & 255, word >>> 8])).toString('utf16le');
+      const previous = cells.at(-1);
+      if (previous?.left === left && previous.right === right) {
+        previous.text += text;
+        continue;
+      }
+      if (previous && left !== previous.right + 2) return;
       cells.push({ left, right, text });
     }
     if (!cells.length || words[p] !== 14) break;
@@ -101,7 +133,8 @@ function readRuledTable(words: number[], start: number): { end: number; markdown
     const columns: string[] = [];
     for (const cell of row) {
       if (starts[columns.length] !== cell.left) return;
-      columns.push(cell.text.replace(/[\\|`*_\[\]~<>]/g, '\\$&'));
+      const text = cell.text.replace(/^\n+|\n+$/g, '').replace(/\n+/g, ' ');
+      columns.push(escapeTableCell(text));
       while (starts[columns.length] < cell.right) columns.push('←M←');
       if (cell.right !== (starts[columns.length] === undefined ? end : starts[columns.length] - 2)) return;
     }
@@ -115,6 +148,22 @@ function isEmbeddedReference(words: number[], i: number): boolean {
   return words[i] === 0x1c && words[i+1] === 0 && words[i+2] === 14 &&
     words[i+4] === 0x30 && words[i+5] === 0xffff && words[i+6] === 0x507 &&
     words[i+7] === 0x12 && words[i+13] === 0x1f;
+}
+
+function readRuby(words: number[], start: number): { html: string; end: number } | undefined {
+  let cursor = start;
+  const fields: string[] = [];
+  for (const [kind, selector] of [[0, 3], [1, 0x82]]) {
+    if (words[cursor] !== 0x1c || words[cursor+1] !== 1 || words[cursor+2] !== 7 ||
+        words[cursor+4] !== kind || words[cursor+5] !== selector || words[cursor+6] !== 0x1d) return;
+    let end = cursor + 7;
+    let text = '';
+    while (words[end] >= 0x20) text += String.fromCharCode(words[end++]);
+    if (!text || words[end] !== 0x1e || words[end+1] !== 5 || words[end+4] !== 0x1f) return;
+    fields.push(text.replace(/[&<>`*_~]/g, char => `&#${char.charCodeAt(0)};`));
+    cursor = end + 5;
+  }
+  return { html: `<ruby>${fields[0]}<rt>${fields[1]}</rt></ruby>`, end: cursor };
 }
 
 function render(words: number[], escapeMarkdown = true, styles?: number[], imagePaths?: Map<number, string>, notes?: Map<number, string>, table?: { offset: number; markdown: string }): string {
@@ -151,6 +200,17 @@ function render(words: number[], escapeMarkdown = true, styles?: number[], image
           out += `\u0005![](${path})\u0006`;
         }
       }
+      if (escapeMarkdown && !hide && cls === 0 && len === 12 &&
+          words[i+4] === 5 && words[i+6] === 0x205 && words[i+11] === 0x1f) {
+        const ruby = readRuby(words, i + len);
+        if (ruby) {
+          if (prefix) { out += '\u0001' + prefix + '\u0002'; prefix = ''; }
+          closeStyles();
+          out += `\u0005${ruby.html}\u0006`;
+          i = ruby.end - 1;
+          continue;
+        }
+      }
       if (escapeMarkdown && cls === 0 && len === 12 && words[i+4] === 0x48 && words[i+6] === 0x325) linkPending = true;
       if (escapeMarkdown && linkPending && cls === 1 && len === 7 && words[i+4] === 0 && words[i+5] === 1) {
         const fields: string[] = [];
@@ -182,8 +242,7 @@ function render(words: number[], escapeMarkdown = true, styles?: number[], image
       }
       if(cls===1 && len===7 && words[i+6]===0x1d) { hide = words[i+4]===1; i+=6; continue; }
       if(!len || i+len>words.length || words[i+len-1]!==0x1f) throw new Error('Unsupported or malformed text record');
-      if (escapeMarkdown && cls === 0x10 && words[i+5] === 1 && words[i+7] === 2 &&
-          words[i+8] === 3 && words[i+12] === 0x8f) {
+      if (escapeMarkdown && isRuledParagraph(words, i)) {
         const table = readRuledTable(words, i);
         if (table) {
           closeStyles();
@@ -315,9 +374,7 @@ function renderBoxGrid(texts: string[], frames: TextFrame[]): string | undefined
         // Match miku-docx2md's merge markers, including rectangular spans.
         if (column > x) rows[row][column] = '←M←';
         else if (row > y) rows[row][column] = '↑M↑';
-        else rows[row][column] = cell.text
-          .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-          .replace(/([\\|`*_\[\]~])/g, '\\$1').replace(/\n/g, '<br>');
+        else rows[row][column] = escapeTableCell(cell.text);
       }
     }
   }
