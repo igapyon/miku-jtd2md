@@ -10,7 +10,7 @@ function fixture(text) {
  const blocks=Math.ceil(t.length/256), n=20+blocks*256+20+blocks*4+4, s=Buffer.alloc(n);s.write('SsmgV.01');s.writeUInt32BE(1,8);s.writeUInt32BE(256,12);s.writeUInt32BE(blocks,16);t.copy(s,20);let p=20+blocks*256;s.writeUInt32BE(t.length,p+8);s.writeUInt32BE(blocks,p+12);s.writeUInt32BE(blocks,p+16);for(let i=0;i<blocks;i++)s.writeUInt32BE(i,p+20+4*i);
  const f=CFB.utils.cfb_new();CFB.utils.cfb_add(f,'/DocumentText',s);return CFB.write(f,{type:'buffer'});
 }
-test('extracts Japanese text and paragraphs from synthetic JTD stream',()=>{const r=convertJtd(fixture('こんにちは\n世界'));assert.equal(r.markdown,'こんにちは\n\n世界\n');assert.deepEqual(r.warnings, []);assert.match(r.notices[0], /^Experimental extraction:/);});
+test('extracts Japanese text and paragraphs from synthetic JTD stream',()=>{const r=convertJtd(fixture('こんにちは\n世界'));assert.equal(r.markdown,'こんにちは\n\n世界\n');assert.deepEqual(r.warnings, []);assert.deepEqual(r.notices, []);});
 test('rejects invalid files',()=>assert.throws(()=>convertJtd(Buffer.from('not a JTD'))));
 
 test('reconstructs the table grid and merged cell from a real JTD fixture', async () => {
@@ -159,7 +159,7 @@ test('skips an incomplete embedded PNG while preserving the other image', () => 
   assert.ok(!result.markdown.includes('image2.png'));
   assert.equal(result.warnings.length, 1);
   assert.match(result.warnings[0], /Embedding 2/);
-  assert.match(result.notices[0], /^Experimental extraction:/);
+  assert.deepEqual(result.notices, []);
 });
 
 test('renders a recognized ruby pair and preserves the base when the reading selector is unknown', () => {

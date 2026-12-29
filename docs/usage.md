@@ -22,9 +22,9 @@ npm run cli -- ./sample.jtd --out ./sample.md --assets-dir ./sample.assets
 
 画像リンクは Markdown の保存先からの相対パスです。標準出力なら実行時の作業ディレクトリが基準です。manifest には画像の格納元、出力ファイル名、メディア型、バイト数が含まれます。
 
-CLI は全件で `Notice: Experimental extraction` を標準エラーとサマリーに出力します。サマリーの `warnings` は、文書ごとに検出した `Warning:` の件数です。`warnings: 0` の場合も、変換で書式や要素が欠ける可能性があります。
+文書に応じて、図形の近似や省略などの注意事項を `Notice:` として標準エラーとサマリーに出力します。サマリーの `warnings` は、文書ごとに検出した `Warning:` の件数です。`warnings: 0` の場合も、変換で書式や要素が欠ける可能性があります。
 
-JavaScript API の `convertJtd()` は共通の注意を `notices`、個別の警告を `warnings` に返します。従来の `warnings` の先頭にあった共通の注意は `notices` に移りました。個別警告を処理する際は `warnings` の先頭から読み取ってください。
+JavaScript API の `convertJtd()` は注意事項を `notices`、警告を `warnings` に返します。該当する項目がない場合は、それぞれ空配列になります。
 
 ## 現在の対応範囲
 

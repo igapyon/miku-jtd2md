@@ -31,7 +31,7 @@ test('stdout and --out agree, with diagnostics and summary routed separately', t
   const standard = cli(input);
   assert.equal(standard.status, 0);
   assert.match(standard.stdout, /^---\ntitle: "word-headings-basic.jtd"/);
-  assert.match(standard.stderr, /^Notice: Experimental extraction:/m);
+  assert.equal(standard.stderr, '');
   assert.doesNotMatch(standard.stderr, /^Warning:/m);
   assert.doesNotMatch(standard.stdout, /^Notice:/m);
   const body = cli(input, '--front-matter', 'exclude', '--verbose');
@@ -43,7 +43,7 @@ test('stdout and --out agree, with diagnostics and summary routed separately', t
   assert.equal(readFileSync(output, 'utf8'), standard.stdout);
   assert.equal(readFileSync(report, 'utf8'), saved.stdout);
   assert.match(saved.stdout, /^warnings: 0$/m);
-  assert.match(saved.stdout, /^Notice: Experimental extraction:/m);
+  assert.doesNotMatch(saved.stdout, /^Notice:/m);
   assert.doesNotMatch(saved.stdout, /^Warning:/m);
   assert.match(saved.stdout, /markdownBytes: \d+/);
   assert.equal(cli(input, '--out', output, '--front-matter', 'exclude').status, 1);
