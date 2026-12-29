@@ -24,6 +24,7 @@ interface RenderOptions {
   escapeMarkdown?: boolean;
   warnings?: string[];
   styles?: readonly number[];
+  figureLines?: ReadonlySet<number>;
   imagePaths?: ReadonlyMap<number, string>;
   notes?: ReadonlyMap<number, string>;
   table?: { offset: number; markdown: string };
@@ -38,7 +39,7 @@ export function renderPlainText(words: number[]): string {
 }
 
 function renderText(words: number[], {
-  escapeMarkdown = true, styles, imagePaths, notes, table, warnings,
+  escapeMarkdown = true, styles, imagePaths, figureLines, notes, table, warnings,
 }: RenderOptions): string {
   let out = '', hide = false;
   let prefix = '';
@@ -73,6 +74,9 @@ function renderText(words: number[], {
       if (table?.offset === i) {
         closeStyles();
         out += `\n\u0005${table.markdown.trimEnd().replaceAll('\n', '\u0007')}\u0006\n`;
+      } else if (escapeMarkdown && figureLines?.has(i)) {
+        closeStyles();
+        out += out.endsWith('───') ? '　───' : '───';
       } else if (escapeMarkdown && isEmbeddedReference(words, i)) {
         const path = imagePaths?.get(words[i+8]);
         if (path) {

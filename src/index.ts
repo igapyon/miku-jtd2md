@@ -1,4 +1,5 @@
 import CFB from 'cfb';
+import { readFigureLines } from './frames.js';
 import { extractImages, type JtdImage } from './images.js';
 import { renderMarkdown } from './markdown-renderer.js';
 import { readNotes } from './notes.js';
@@ -9,7 +10,7 @@ export type { JtdImage } from './images.js';
 
 const MAX_INPUT = 64 * 1024 * 1024;
 
-export function convertJtd(input: Uint8Array, options?: { imagePath?: (image: JtdImage) => string }): { markdown: string; warnings: string[]; images: JtdImage[] } {
+export function convertJtd(input: Uint8Array, options?: { imagePath?: (image: JtdImage) => string }): { markdown: string; notices: string[]; warnings: string[]; images: JtdImage[] } {
   if (input.byteLength > MAX_INPUT) throw new Error('Input exceeds 64 MiB limit');
   let file: ReturnType<typeof CFB.read>;
   try { file=CFB.read(Buffer.from(input),{type:'buffer'}); } catch { throw new Error('Invalid or unsupported compound file'); }
@@ -17,17 +18,23 @@ export function convertJtd(input: Uint8Array, options?: { imagePath?: (image: Jt
   if(!entry?.content) throw new Error('DocumentText stream not found; compressed or unsupported JTD');
   const parts = unpack(Buffer.from(entry.content));
   const words = textUnits(parts);
-  const warnings = ['Experimental extraction: formatting, tables, images and other elements may be missing.'];
+  const warnings: string[] = [];
+  const notices = ['Experimental extraction: formatting, tables, images and other elements may be missing.'];
   const { images, imagePaths } = options?.imagePath
     ? extractImages(file, image => options.imagePath!(image), warnings)
     : { images: [], imagePaths: new Map<number, string>() };
+  const figureLines = readFigureLines(file, words, notices, warnings);
   const { appended, table } = renderTextBoxes(file, words, warnings);
   const markdown = renderMarkdown(words, {
     styles: readCharacterStyles(parts, words.length),
     imagePaths,
+    figureLines,
     notes: readNotes(file),
     warnings,
     table,
   }) + appended;
-  return { markdown, warnings, images };
+  if (figureLines.size) {
+    notices.push('Horizontal vector lines are represented by short text strokes at their body references; size and position are approximate.');
+  }
+  return { markdown, notices, warnings, images };
 }

@@ -1,11 +1,13 @@
 import { escapeMarkdownText } from './markdown-text.js';
 import CFB from 'cfb';
+import { frameRecords } from './frames.js';
 import { findOnlyEmbeddedReference } from './embedded-reference.js';
 import { renderPlainText } from './markdown-renderer.js';
 import { escapeTableCell, renderMarkdownTable } from './markdown-table.js';
 import { signature, textUnits, unpack } from './text-stream.js';
 
 interface TextFrame {
+  index: number;
   x: number;
   y: number;
   width: number;
@@ -13,24 +15,16 @@ interface TextFrame {
 }
 
 function readTextFrames(file: ReturnType<typeof CFB.read>): TextFrame[] {
-  const entry = CFB.find(file, '/Frame');
-  if (!entry?.content) return [];
-  const buffer = Buffer.from(entry.content);
   const frames: TextFrame[] = [];
-  for (let offset = 8; offset + 4 <= buffer.length;) {
-    const type = buffer.readUInt16BE(offset);
-    const length = buffer.readUInt16BE(offset + 2);
-    if (length === 0) break;
-    if (offset + 4 + length > buffer.length) throw new Error('Truncated frame');
-    if (type === 0x102 && length >= 38 && buffer.readUInt16BE(offset + 8) === 2) {
-      frames.push({
-        x: buffer.readInt32BE(offset + 26),
-        y: buffer.readInt32BE(offset + 30),
-        width: buffer.readUInt32BE(offset + 34),
-        height: buffer.readUInt32BE(offset + 38),
-      });
-    }
-    offset += 4 + length;
+  for (const record of frameRecords(file)) {
+    if (record.readUInt16BE(8) !== 2 || record.length < 42) continue;
+    frames.push({
+      index: record.readUInt32BE(4),
+      x: record.readInt32BE(26),
+      y: record.readInt32BE(30),
+      width: record.readUInt32BE(34),
+      height: record.readUInt32BE(38),
+    });
   }
   return frames;
 }
@@ -45,7 +39,7 @@ function extractBoxTexts(file: ReturnType<typeof CFB.read>): string[] {
 }
 
 // Only recognize a complete grid of non-overlapping boxes inside one empty frame.
-function renderBoxGrid(texts: string[], frames: TextFrame[]): string | undefined {
+function renderBoxGrid(texts: string[], frames: TextFrame[]): { markdown: string; fillsFrame: boolean } | undefined {
   if (texts.length < 3 || texts.length !== frames.length || texts[0] !== '') return;
   const parent = frames[0];
   const cells = frames.slice(1).map((frame, index) => ({ ...frame, text: texts[index + 1] }));
@@ -70,7 +64,9 @@ function renderBoxGrid(texts: string[], frames: TextFrame[]): string | undefined
     }
   }
   if (rows.some(row => row.includes(undefined))) return;
-  return renderMarkdownTable(rows, rows[0].length) + '\n';
+  const fillsFrame = xs[0] === 0 && ys[0] === 0 &&
+    xs.at(-1) === parent.width && ys.at(-1) === parent.height;
+  return { markdown: renderMarkdownTable(rows, rows[0].length) + '\n', fillsFrame };
 }
 
 export function renderTextBoxes(
@@ -82,20 +78,29 @@ export function renderTextBoxes(
     const boxes = extractBoxTexts(file);
     if (!boxes.some(Boolean)) return { appended: '' };
 
-    const grid = renderBoxGrid(boxes, readTextFrames(file));
+    const frames = readTextFrames(file);
+    const grid = renderBoxGrid(boxes, frames);
     if (!grid) {
       const appended = '\n' + boxes.filter(Boolean).map(escapeMarkdownText).join('\n\n') + '\n';
       warnings.push('Text boxes are appended in storage order; their original position and table structure are not preserved.');
       return { appended };
     }
 
+    if (!grid.fillsFrame) {
+      warnings.push('The text box grid does not cover the frame; check the outer rows and columns.');
+    }
+    if (!frames.every((frame, index) => frame.index === index)) {
+      warnings.push('Text box frame order is uncertain; check the assignment of text to cells.');
+    }
     const offset = findOnlyEmbeddedReference(words);
     const inlineOffset = offset !== undefined && words[offset + 8] === 0 && words[offset + 9] === 0 &&
       !CFB.find(file, '/EmbedItems/EmbeddingInfo') ? offset : undefined;
-    warnings.push('A text box grid was rendered as a table based on geometry; check its position and structure.');
-    return inlineOffset !== undefined
-      ? { appended: '', table: { offset: inlineOffset, markdown: grid } }
-      : { appended: '\n' + grid };
+    if (inlineOffset === undefined) {
+      warnings.push('A text box table was appended at the end because its body reference could not be identified.');
+      return { appended: '\n' + grid.markdown };
+    }
+
+    return { appended: '', table: { offset: inlineOffset, markdown: grid.markdown } };
   } catch {
     warnings.push('Text boxes could not be extracted and may be missing.');
     return { appended: '' };

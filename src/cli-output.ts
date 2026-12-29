@@ -23,10 +23,11 @@ export function addFrontMatter(markdown: string, input: string, pkg: { name: str
   return metadata + markdown;
 }
 
-export function formatSummary(markdown: string, warnings: readonly string[]): string {
+export function formatSummary(markdown: string, warnings: readonly string[], notices: readonly string[]): string {
   return [
     'markdownBytes: ' + Buffer.byteLength(markdown),
     'warnings: ' + warnings.length,
+    ...notices.map(message => 'Notice: ' + message),
     ...warnings.map(message => 'Warning: ' + message),
     '',
   ].join('\n');

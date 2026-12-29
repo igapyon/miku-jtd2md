@@ -10,7 +10,7 @@ function fixture(text) {
  const blocks=Math.ceil(t.length/256), n=20+blocks*256+20+blocks*4+4, s=Buffer.alloc(n);s.write('SsmgV.01');s.writeUInt32BE(1,8);s.writeUInt32BE(256,12);s.writeUInt32BE(blocks,16);t.copy(s,20);let p=20+blocks*256;s.writeUInt32BE(t.length,p+8);s.writeUInt32BE(blocks,p+12);s.writeUInt32BE(blocks,p+16);for(let i=0;i<blocks;i++)s.writeUInt32BE(i,p+20+4*i);
  const f=CFB.utils.cfb_new();CFB.utils.cfb_add(f,'/DocumentText',s);return CFB.write(f,{type:'buffer'});
 }
-test('extracts Japanese text and paragraphs from synthetic JTD stream',()=>{const r=convertJtd(fixture('こんにちは\n世界'));assert.equal(r.markdown,'こんにちは\n\n世界\n');assert.ok(r.warnings.length);});
+test('extracts Japanese text and paragraphs from synthetic JTD stream',()=>{const r=convertJtd(fixture('こんにちは\n世界'));assert.equal(r.markdown,'こんにちは\n\n世界\n');assert.deepEqual(r.warnings, []);assert.match(r.notices[0], /^Experimental extraction:/);});
 test('rejects invalid files',()=>assert.throws(()=>convertJtd(Buffer.from('not a JTD'))));
 
 test('reconstructs the table grid and merged cell from a real JTD fixture', async () => {
@@ -25,7 +25,7 @@ test('reconstructs the table grid and merged cell from a real JTD fixture', asyn
    '| C1 | C2 | C3 |',
    '',
  ].join('\n'));
- assert.ok(result.warnings.some(warning => warning.includes('based on geometry')));
+ assert.ok(!result.warnings.some(warning => warning.includes('text box')));
 });
 
 
@@ -87,7 +87,38 @@ test('restores comment references and bodies from an imported JTD', () => {
 test('reconstructs the ruled table with the same horizontal merge as the text-box table', () => {
   const fixture = suffix => readFileSync(new URL(
     `./fixtures/jtd/word-table-merged-cell-basic${suffix}.jtd`, import.meta.url));
-  assert.equal(convertJtd(fixture('-keisen')).markdown, convertJtd(fixture('')).markdown);
+  const result = convertJtd(fixture('-keisen'));
+  assert.equal(result.markdown, convertJtd(fixture('')).markdown);
+  assert.ok(!result.warnings.some(warning => warning.includes('ruled table cells')));
+});
+
+test('reports uncertain frame coverage and missing table anchors separately', () => {
+  const input = readFileSync(new URL('./fixtures/jtd/word-table-merged-cell-basic.jtd', import.meta.url));
+  const file = CFB.read(input, { type: 'buffer' });
+  const frame = CFB.find(file, '/Frame');
+  const bytes = Buffer.from(frame.content);
+  const parent = bytes.indexOf(Buffer.from('01020038000000000002', 'hex'));
+  assert.ok(parent >= 0);
+  const width = bytes.readUInt32BE(parent + 34);
+  bytes.writeUInt32BE(width + 1, parent + 34);
+  frame.content = bytes;
+  const partial = convertJtd(CFB.write(file, { type: 'buffer' }));
+  assert.ok(partial.warnings.some(warning => warning.includes('cover the frame')));
+  assert.match(partial.markdown, /B2 .*←M←/);
+
+  bytes.writeUInt32BE(width, parent + 34);
+  bytes.writeUInt32BE(9, parent + 4);
+  frame.content = bytes;
+  const unordered = convertJtd(CFB.write(file, { type: 'buffer' }));
+  assert.ok(unordered.warnings.some(warning => warning.includes('frame order')));
+  assert.ok(!unordered.warnings.some(warning => warning.includes('cover the frame')));
+
+  bytes.writeUInt32BE(0, parent + 4);
+  frame.content = bytes;
+  CFB.utils.cfb_add(file, '/EmbedItems/EmbeddingInfo', Buffer.from([1]));
+  const appended = convertJtd(CFB.write(file, { type: 'buffer' }));
+  assert.ok(appended.warnings.some(warning => warning.includes('appended at the end')));
+  assert.equal(appended.markdown.match(/B2/g)?.length, 1);
 });
 
 test('keeps a referenced text-box table before the following body paragraph', () => {
@@ -126,7 +157,9 @@ test('skips an incomplete embedded PNG while preserving the other image', () => 
   assert.deepEqual(result.images.map(image => image.index), [0]);
   assert.ok(result.markdown.includes('![](image1.jpg)'));
   assert.ok(!result.markdown.includes('image2.png'));
-  assert.ok(result.warnings.some(warning => warning.includes('Embedding 2')));
+  assert.equal(result.warnings.length, 1);
+  assert.match(result.warnings[0], /Embedding 2/);
+  assert.match(result.notices[0], /^Experimental extraction:/);
 });
 
 test('renders a recognized ruby pair and preserves the base when the reading selector is unknown', () => {
@@ -238,4 +271,165 @@ test('warns for an unrendered multi-cell row but not a full-width ruled heading'
     .some(warning => warning.includes('ruled table cells'));
   assert.equal(warned([...header, ...cell(0, 40, 65), 14]), false);
   assert.equal(warned([...header, ...cell(0, 18, 65), ...cell(20, 40, 66), 14]), true);
+});
+
+function extendedRow(prefix, spans, closed = false) {
+  const geometry = [40, 0, 0];
+  const cells = [];
+  for (const [left, right, text, flag = 255] of spans) {
+    geometry.push(closed ? 27 : 19, 0, closed ? 8 : 0, right - left);
+    cells.push(28, 48, 12, 0, left, right, flag, 0, 12, 0, 48, 31, ...text);
+  }
+  geometry.push(19, 0);
+  const length = 12 + prefix.length + geometry.length;
+  return [28, 16, length, 0, ...prefix, 143, geometry.length, ...geometry,
+    65535, 0, length, 0, 16, 31, ...cells, 14];
+}
+
+test('preserves padded prose and visible fields around adjacent ruled grids', () => {
+  const field = [28, 0, 12, 0, 7, 48, 0x20d, 0, 12, 0, 0, 31,
+    28, 1, 7, 0, 0, 3, 29, 65, 124, 30, 5, 0, 1, 31];
+  const prose = extendedRow([32, 4, 5, 0, 5, 0, 36, 1, 2], [[2, 38, [80, 10]]]);
+  const first = extendedRow([36, 1, 0], [[2, 20, [...field, 66]], [22, 38, [67], 1]]);
+  const last = extendedRow([32, 4, 5, 0, 5, 0, 36, 1, 0], [[2, 20, [68]], [22, 38, [69]]], true);
+  const next = extendedRow([], [[2, 12, [70]], [14, 38, [71]]]);
+  const result = convertJtd(fixture(String.fromCharCode(...prose, ...first, ...last, ...next, ...next, ...prose)));
+  assert.equal(result.markdown, [
+    'P', '', '| A\\|B | C |', '| --- | --- |', '| D | E |', '',
+    '| F | G |', '| --- | --- |', '| F | G |', '', 'P', '',
+  ].join('\n'));
+  assert.ok(!result.warnings.some(warning => warning.includes('ruled table cells')));
+});
+
+test('keeps the fallback warning for an unsupported field in a ruled row', () => {
+  const row = extendedRow([], [[2, 20, [65]], [22, 38, [66]]]);
+  const unknown = [28, 0, 12, 0, 7, 48, 0x20d, 0, 12, 0, 0, 31,
+    28, 1, 7, 0, 0, 3, 29, 67, 30, 5, 0, 2, 31];
+  const result = convertJtd(fixture(String.fromCharCode(...row,
+    ...extendedRow([], [[2, 20, unknown], [22, 38, [68]]]))));
+  assert.ok(result.warnings.some(warning => warning.includes('ruled table cells')));
+  assert.match(result.markdown, /CD/);
+});
+
+test('joins a narrow vertical heading only between horizontal rules', () => {
+  const row = (label, item, closed = false) => extendedRow([], [
+    [2, 6, label ? [label.charCodeAt(0), 10] : []],
+    [8, 38, Array.from(item, c => c.charCodeAt(0))],
+  ], closed);
+  const convert = rows => convertJtd(fixture(String.fromCharCode(...rows.flat()))).markdown;
+  const top = row('', '区分', true);
+  const body = [row('', '備品'), row('対', ''), row('', ''), row('象', '旅費'), row('費', '')];
+  const bottom = row('', '', true);
+  const result = convert([top, ...body, bottom]);
+  assert.match(result, /対象費 \| 備品/);
+  assert.equal(result.match(/↑M↑/g)?.length, 5);
+  assert.doesNotMatch(convert([top, ...body]), /↑M↑/);
+  const codes = [row('甲', '東京'), row('乙', '大阪'), row('丙', '京都', true)];
+  assert.doesNotMatch(convert([top, row('', '備品'), ...codes]), /↑M↑/);
+  assert.doesNotMatch(convert([top, ...body, row('A', '', true)]), /↑M↑/);
+});
+
+test('excludes an empty double border row from the vertical heading', () => {
+  const row = (letter, label) => extendedRow([], [
+    [0, 8, []], [12, 16, letter ? [letter.charCodeAt(0)] : []],
+    [18, 36, Array.from(label, c => c.charCodeAt(0))], [40, 48, []],
+  ]);
+  const border = [28, 16, 27, 0, 143, 15, 48, 0, 9, 39, 0, 36, 5, 22, 0, 36, 19, 35, 0, 0, 8,
+    65535, 0, 27, 0, 16, 31, ...extendedRow([], [[0, 8, []], [40, 48, []]]).slice(-25)];
+  const units = [...border, ...row('', ''), ...row('経', '旅費'), ...row('', ''),
+    ...row('費', '備品'), ...row('額', ''), ...border];
+  const result = convertJtd(fixture(String.fromCharCode(...units)));
+  assert.match(result.markdown, /経費額/);
+  assert.equal(result.markdown.match(/↑M↑/g)?.length, 4);
+  assert.ok(!result.warnings.some(warning => warning.includes('ruled table cells')));
+});
+
+test('distinguishes a legacy full-width spacer from unrendered data', () => {
+  const header = [28, 16, 27, 0, 0, 1, 39, 2, 3, 0, 81, 0, 143, 7, 162, 0, 0,
+    8, 159, 0, 0, 65535, 0, 27, 0, 16, 31];
+  const convert = (right, text) => convertJtd(fixture(String.fromCharCode(
+    ...header, 28, 48, 12, 0, 0, right, 255, 0, 12, 0, 48, 31, text, 14)));
+  const warned = result => result.warnings.some(warning => warning.includes('ruled table cells'));
+  assert.equal(warned(convert(162, 10)), false);
+  assert.equal(warned(convert(160, 10)), true);
+  const data = convert(162, 65);
+  assert.equal(warned(data), true);
+  assert.match(data.markdown, /A/);
+});
+
+test('reports only referenced vector frames once, with and without image export', () => {
+  const ref = id => String.fromCharCode(28, 0, 14, 0, 48, 65535, 0x507, 18, id, 0, 14, 0, 0, 31);
+  const file = CFB.read(fixture('前' + ref(0) + ref(2) + ref(2) + ref(3) + '後'), { type: 'buffer' });
+  const frame = (id, kind) => {
+    const record = Buffer.alloc(60);
+    record.writeUInt16BE(0x102, 0);
+    record.writeUInt16BE(56, 2);
+    record.writeUInt32BE(id, 4);
+    record.writeUInt16BE(kind, 8);
+    return record;
+  };
+  CFB.utils.cfb_add(file, '/Frame', Buffer.concat([
+    Buffer.alloc(8), frame(0, 4), frame(2, 4), frame(3, 2), frame(5, 4),
+  ]));
+  CFB.utils.cfb_add(file, '/FigureData/main_data/FDMVector', Buffer.alloc(64, 1));
+  const input = CFB.write(file, { type: 'buffer' });
+  for (const options of [{}, { imagePath: () => 'unused.png' }]) {
+    const result = convertJtd(input, options);
+    assert.equal(result.markdown, '前後\n');
+    assert.deepEqual(result.images, []);
+    assert.deepEqual(result.warnings, []);
+    assert.deepEqual(result.notices.filter(message => message.includes('frame IDs')),
+      ['Unsupported vector drawings skipped (frame IDs: 0, 2).']);
+  }
+});
+
+test('renders indexed horizontal strokes at body references and rejects inconsistent geometry', () => {
+  const ref = id => String.fromCharCode(28, 0, 14, 0, 48, 65535, 0x507, 18, id, 0, 14, 0, 0, 31);
+  const file = CFB.read(fixture('前' + ref(0) + ref(2) + '後'), { type: 'buffer' });
+  const frames = Buffer.alloc(16 + 2 * 60);
+  frames.writeUInt32BE(0x01010004, 8);
+  frames.writeUInt32BE(2, 12);
+  const index = Buffer.alloc(26 + 2 * 22);
+  const vectors = Buffer.alloc(64);
+  index.writeUInt16BE(0x030b, 0);
+  index.writeUInt32BE(2, 22);
+  for (let i = 0; i < 2; i++) {
+    const frame = 16 + i * 60;
+    frames.writeUInt32BE(0x01020038, frame);
+    frames.writeUInt32BE(i * 2, frame + 4);
+    frames.writeUInt16BE(4, frame + 8);
+    frames.writeUInt32BE(i + 1, frame + 10);
+    frames.writeUInt32BE(1003, frame + 34);
+    frames.writeUInt32BE(20, frame + 38);
+    const entry = 26 + i * 22;
+    const x = -1000 + i * 500;
+    index.writeUInt32BE(i * 32, entry);
+    index.writeUInt16BE(256, entry + 4);
+    [x - 4, x + 397, -24, -16].forEach((v, j) => index.writeInt32BE(v, entry + 6 + j * 4));
+    vectors.writeUInt32BE(0x01000160, i * 32);
+    vectors.writeUInt16BE(32, i * 32 + 4);
+    vectors.writeUInt16BE(8, i * 32 + 8);
+    [x, -20, x + 393, -20].forEach((v, j) => vectors.writeInt32BE(v, i * 32 + 16 + j * 4));
+  }
+  CFB.utils.cfb_add(file, '/Frame', frames);
+  CFB.utils.cfb_add(file, '/FigureData/main_data/FDMIndex', index);
+  const entry = CFB.utils.cfb_add(file, '/FigureData/main_data/FDMVector', vectors);
+  const convert = () => convertJtd(CFB.write(file, { type: 'buffer' }));
+  const result = convert();
+  assert.equal(result.markdown, '前───　───後\n');
+  assert.deepEqual(result.warnings, []);
+  assert.ok(result.notices.some(message => message.includes('Horizontal vector lines')));
+
+  const diagonal = Buffer.from(vectors);
+  diagonal.writeInt32BE(-10, 60);
+  entry.content = diagonal;
+  const mixed = convert();
+  assert.equal(mixed.markdown, '前───後\n');
+  assert.deepEqual(mixed.warnings, []);
+  assert.ok(mixed.notices.includes('Unsupported vector drawings skipped (frame IDs: 2).'));
+  entry.content = vectors.subarray(0, 31);
+  entry.size = entry.content.length;
+  const truncated = convert();
+  assert.equal(truncated.markdown, '前後\n');
+  assert.match(truncated.warnings[0], /truncated .*frame IDs: 0, 2\)/);
 });
