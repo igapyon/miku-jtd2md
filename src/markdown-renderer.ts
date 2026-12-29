@@ -1,0 +1,202 @@
+import { escapeMarkdownText } from './markdown-text.js';
+import { isTextFieldEnd, readCommentReference, readParagraphAttributes, readRuby, readVisibilityChange } from './text-records.js';
+import { isHyperlinkStart, readHyperlink } from './hyperlink.js';
+import { isEmbeddedReference } from './embedded-reference.js';
+import { isRuledParagraph, readRuledTable } from './ruled-table.js';
+
+function styleTags(flags: number): string[] {
+  if (!(flags & 0x80000000)) return [];
+  const tags: string[] = [];
+  const bold = (flags >>> 26) & 3;
+  const italic = (flags >>> 28) & 3;
+  if (bold === 1 || bold === 2) tags.push('strong');
+  if (italic === 1 || italic === 2) tags.push('em');
+  if (flags & 0x10) tags.push('ins');
+  if (flags & 0x40) tags.push('del');
+  return tags;
+}
+
+function escapeRubyText(text: string): string {
+  return text.replace(/[&<>`*_~]/g, char => `&#${char.charCodeAt(0)};`);
+}
+
+interface RenderOptions {
+  escapeMarkdown?: boolean;
+  styles?: readonly number[];
+  imagePaths?: ReadonlyMap<number, string>;
+  notes?: ReadonlyMap<number, string>;
+  table?: { offset: number; markdown: string };
+}
+
+export function renderMarkdown(words: number[], options: Omit<RenderOptions, 'escapeMarkdown'> = {}): string {
+  return renderText(words, options);
+}
+
+export function renderPlainText(words: number[]): string {
+  return renderText(words, { escapeMarkdown: false });
+}
+
+function renderText(words: number[], {
+  escapeMarkdown = true, styles, imagePaths, notes, table,
+}: RenderOptions): string {
+  let out = '', hide = false;
+  let prefix = '';
+  let linkPending = false;
+  const usedNotes = new Map<number, string>();
+  let openTags: string[] = [];
+  function flushPrefix() {
+    if (!prefix) return;
+    out += '\u0001' + prefix + '\u0002';
+    prefix = '';
+  }
+  function closeStyles() {
+    for (const tag of openTags.reverse()) out += `\u0003</${tag}>\u0004`;
+    openTags = [];
+  }
+  for (let i = 0; i < words.length; i++) {
+    const c = words[i];
+    if (c === 0x1c) {
+      const cls = words[i + 1];
+      const len = words[i + 2];
+      const comment = notes?.size ? readCommentReference(words, i) : undefined;
+      const noteText = comment && notes?.get(comment.id);
+      if (comment && noteText !== undefined) {
+        closeStyles();
+        usedNotes.set(comment.id, noteText);
+        out += `\u0005[^comment-${comment.id + 1}]\u0006`;
+        i = comment.end - 1;
+        continue;
+      }
+      if (table?.offset === i) {
+        closeStyles();
+        out += `\n\u0005${table.markdown.trimEnd().replaceAll('\n', '\u0007')}\u0006\n`;
+      } else if (escapeMarkdown && isEmbeddedReference(words, i)) {
+        const path = imagePaths?.get(words[i+8]);
+        if (path) {
+          closeStyles();
+          out += `\u0005![](${path})\u0006`;
+        }
+      }
+      if (escapeMarkdown && !hide) {
+        const ruby = readRuby(words, i);
+        if (ruby) {
+          flushPrefix();
+          closeStyles();
+          out += `\u0005<ruby>${escapeRubyText(ruby.base)}<rt>${escapeRubyText(ruby.reading)}</rt></ruby>\u0006`;
+          i = ruby.end - 1;
+          continue;
+        }
+      }
+      if (escapeMarkdown && isHyperlinkStart(words, i)) linkPending = true;
+      if (escapeMarkdown && linkPending) {
+        const link = readHyperlink(words, i);
+        if (link) {
+          const label = escapeMarkdownText(link.label);
+          const target = link.target;
+          flushPrefix();
+          closeStyles();
+          if (/^https?:\/\//i.test(target)) {
+            const safe = encodeURI(target).replace(/[()]/g, c => c === '(' ? '%28' : '%29');
+            out += `\u0005[${label}](${safe})\u0006`;
+          } else {
+            out += `\u0005${label}\u0006`;
+          }
+          i = link.end - 1;
+          linkPending = false;
+          continue;
+        }
+      }
+      const hidden = readVisibilityChange(words, i);
+      if (hidden !== undefined) {
+        hide = hidden;
+        i += len - 1;
+        continue;
+      }
+      if (!len || i + len > words.length || words[i + len - 1] !== 0x1f) {
+        throw new Error('Unsupported or malformed text record');
+      }
+      if (escapeMarkdown && isRuledParagraph(words, i)) {
+        const table = readRuledTable(words, i);
+        if (table) {
+          closeStyles();
+          out += `\n\u0005${table.markdown.replaceAll('\n', '\u0007')}\u0006\n`;
+          i = table.end - 1;
+          continue;
+        }
+      }
+      if (escapeMarkdown && cls === 0x10) {
+        linkPending = false;
+        const { style, listType, level } = readParagraphAttributes(words, i, i + len - 4);
+        prefix = listType >= 0 && listType <= 2 && level > 0 && level <= 10
+          ? '    '.repeat(level - 1) + (listType === 1 ? '1. ' : '- ')
+          : style >= 1 && style <= 6 ? '#'.repeat(style) + ' ' : '';
+      }
+      i += len - 1;
+      continue;
+    }
+    if (isTextFieldEnd(words, i)) {
+      hide = false;
+      i += 4;
+      continue;
+    }
+    if(hide) continue;
+    if (c === 10 || c === 14 || c === 12) {
+      closeStyles();
+      out += escapeMarkdown ? String.fromCharCode(c) : '\n';
+      prefix = '';
+    } else if (c === 9) {
+      out += '\t';
+    } else if (c >= 32) {
+      flushPrefix();
+      const nextTags = styles ? styleTags(styles[i] ?? 0) : [];
+      if (nextTags.join() !== openTags.join()) {
+        closeStyles();
+        for (const tag of nextTags) out += `\u0003<${tag}>\u0004`;
+        openTags = nextTags;
+      }
+      out += String.fromCharCode(c);
+    }
+  }
+  closeStyles();
+  if (!escapeMarkdown) return out.replace(/\r/g, '').replace(/\n*$/, '') + '\n';
+  return renderBlocks(out, usedNotes);
+}
+
+function renderBlockBody(body: string): string {
+  // Row and page breaks stay within a Markdown block.
+  return body.split(/[\f\u000e]/).map(segment => {
+    const fragments = segment.split(/(\u0003<\/?(?:strong|em|ins|del)>\u0004|\u0005[^\u0006]*\u0006)/);
+    const text = fragments.map(fragment => {
+      if (/^[\u0003\u0005]/.test(fragment)) return fragment.slice(1, -1);
+      return escapeMarkdownText(fragment);
+    }).join('');
+    return text.replace(/^(\s*)(#{1,6}\s|>\s|[-+*]\s|\d+[.)]\s)/, '$1\\$2');
+  }).join('\n');
+}
+
+function renderBlocks(out: string, usedNotes: ReadonlyMap<number, string>): string {
+  const lines = out.replace(/\r/g, '').split('\n');
+  const result: string[] = [];
+  let previousList = false;
+  for (const line of lines) {
+    const match = line.match(/^\u0001([^\u0002]*)\u0002/);
+    const prefix = match?.[1] ?? '';
+    const body = renderBlockBody(line.slice(match?.[0].length ?? 0));
+    const list = prefix.endsWith('- ') || prefix.endsWith('1. ');
+    if (body.trim()) {
+      if (result.length && !(previousList && list)) result.push('');
+      result.push(prefix + body.replaceAll('<strong>', '**').replaceAll('</strong>', '**')
+        .replaceAll('<em>', '*').replaceAll('</em>', '*')
+        .replaceAll('<del>', '~~').replaceAll('</del>', '~~'));
+      previousList = list;
+    }
+  }
+  if (usedNotes.size) {
+    result.push('');
+    for (const [id, noteText] of usedNotes) {
+      const text = escapeMarkdownText(noteText).replace(/\n/g, '\n    ');
+      result.push(`[^comment-${id + 1}]: ${text}`);
+    }
+  }
+  return result.join('\n').replaceAll('\u0007', '\n') + '\n';
+}
