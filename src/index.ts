@@ -27,25 +27,148 @@ function textUnits(parts: Buffer[]): number[] {
   else throw new Error('Unsupported text format');
   return words;
 }
-function render(words: number[], escapeMarkdown = true): string {
+function readCharacterStyles(parts: Buffer[], wordCount: number): number[] | undefined {
+  const source = parts[0];
+  if (!signature(source, 'TextV.01')) return;
+  let offset = 12 + wordCount * 2;
+  const styles: number[] = [];
+  let flags = 0;
+  while (offset < source.length && styles.length < wordCount) {
+    const event = source[offset++];
+    if (event === 0) {
+      if (offset + 4 > source.length) return;
+      const count = source.readUInt32BE(offset);
+      offset += 4;
+      if (count > wordCount - styles.length) return;
+      for (let i = 0; i < count; i++) styles.push(flags);
+    } else if (event === 0xfe) {
+      while (offset < source.length && source[offset] !== 0xff) {
+        if (offset + 2 > source.length) return;
+        const id = source[offset++], length = source[offset++];
+        if (offset + length > source.length) return;
+        if (id === 20 && length === 4) flags = source.readUInt32BE(offset);
+        offset += length;
+      }
+      if (offset + 2 > source.length || source[offset] !== 0xff || source[offset + 1] !== 0) return;
+      offset += 2;
+      styles.push(flags);
+    } else return;
+  }
+  return styles.length === wordCount ? styles : undefined;
+}
+
+function styleTags(flags: number): string[] {
+  if (!(flags & 0x80000000)) return [];
+  const tags: string[] = [];
+  const bold = (flags >>> 26) & 3;
+  const italic = (flags >>> 28) & 3;
+  if (bold === 1 || bold === 2) tags.push('strong');
+  if (italic === 1 || italic === 2) tags.push('em');
+  if (flags & 0x10) tags.push('ins');
+  if (flags & 0x40) tags.push('del');
+  return tags;
+}
+
+function render(words: number[], escapeMarkdown = true, styles?: number[]): string {
   let out = '', hide = false;
+  let prefix = '';
+  let linkPending = false;
+  let openTags: string[] = [];
+  function closeStyles() { for (const tag of openTags.reverse()) out += `\u0003</${tag}>\u0004`; openTags = []; }
   for(let i=0;i<words.length;i++) {
     const c=words[i];
     if(c===0x1c) {
       const cls=words[i+1], len=words[i+2];
+      if (escapeMarkdown && cls === 0 && len === 12 && words[i+4] === 0x48 && words[i+6] === 0x325) linkPending = true;
+      if (escapeMarkdown && linkPending && cls === 1 && len === 7 && words[i+4] === 0 && words[i+5] === 1) {
+        const fields: string[] = [];
+        let cursor = i;
+        for (const type of [0, 1, 2]) {
+          if (words[cursor] !== 0x1c || words[cursor+1] !== 1 || words[cursor+2] !== 7 || words[cursor+4] !== type) break;
+          const end = words.indexOf(0x1e, cursor+7);
+          if (end < 0 || words[end+1] !== 5 || words[end+4] !== 0x1f) break;
+          const values = words.slice(cursor+7, end);
+          if (values.some(value => value < 0x20)) break;
+          fields.push(values.map(value => String.fromCharCode(value)).join(''));
+          cursor = end + 5;
+        }
+        if (fields.length === 3) {
+          const label = fields[0].replace(/([\\`*_\[\]<>])/g, '\\$1');
+          const target = fields[1];
+          if (prefix) { out += '\u0001' + prefix + '\u0002'; prefix = ''; }
+          closeStyles();
+          if (/^https?:\/\//i.test(target)) {
+            const safe = encodeURI(target).replace(/[()]/g, c => c === '(' ? '%28' : '%29');
+            out += `\u0005[${label}](${safe})\u0006`;
+          } else {
+            out += `\u0005${label}\u0006`;
+          }
+          i = cursor - 1;
+          linkPending = false;
+          continue;
+        }
+      }
       if(cls===1 && len===7 && words[i+6]===0x1d) { hide = words[i+4]===1; i+=6; continue; }
       if(!len || i+len>words.length || words[i+len-1]!==0x1f) throw new Error('Unsupported or malformed text record');
+      if (escapeMarkdown && cls === 0x10) {
+        linkPending = false;
+        let style = -1, listType = -1, level = 0;
+        for (let p = i + 4; p + 1 < i + len - 4;) {
+          const tag = words[p], count = words[p + 1];
+          if (tag === 0xffff || p + 2 + count > i + len - 4) break;
+          if (tag === 0 && count === 1) style = words[p + 2];
+          if (tag === 0x50 && count === 2) level = words[p + 2];
+          if (tag === 0xa3 && count === 2) listType = words[p + 2];
+          p += 2 + count;
+        }
+        prefix = listType >= 0 && listType <= 2 && level > 0 && level <= 10
+          ? '    '.repeat(level - 1) + (listType === 1 ? '1. ' : '- ')
+          : style >= 1 && style <= 6 ? '#'.repeat(style) + ' ' : '';
+      }
       i+=len-1; continue;
     }
     if(c===0x1e && words[i+1]===5 && words[i+4]===0x1f) {hide=false;i+=4;continue;}
     if(hide) continue;
-    if(c===10 || c===14 || c===12) out+='\n';
+    if (c === 10 || c === 14 || c === 12) {
+      closeStyles();
+      out += escapeMarkdown ? String.fromCharCode(c) : '\n';
+      prefix = '';
+    }
     else if(c===9) out+='\t';
-    else if(c>=32) out+=String.fromCharCode(c);
+    else if(c>=32) {
+      if (prefix) { out += '\u0001' + prefix + '\u0002'; prefix = ''; }
+      const nextTags = styles ? styleTags(styles[i] ?? 0) : [];
+      if (nextTags.join() !== openTags.join()) {
+        closeStyles();
+        for (const tag of nextTags) out += `\u0003<${tag}>\u0004`;
+        openTags = nextTags;
+      }
+      out+=String.fromCharCode(c);
+    }
   }
+  closeStyles();
   if (!escapeMarkdown) return out.replace(/\r/g, '').replace(/\n*$/, '') + '\n';
   // Escape Markdown control characters so source text is not accidentally interpreted as formatting.
-  return out.replace(/\r/g,'').split('\n').map(line=>line.replace(/([\\`*_\[\]<>])/g,'\\$1').replace(/^(\s*)(#{1,6}\s|>\s|[-+*]\s|\d+[.)]\s)/,'$1\\$2')).join('\n').replace(/\n*$/,'')+'\n';
+  // Only paragraph ends separate Markdown blocks. Row and page breaks stay within a block.
+  const lines = out.replace(/\r/g, '').split('\n');
+  const result: string[] = [];
+  let previousList = false;
+  for (const line of lines) {
+    const match = line.match(/^\u0001([^\u0002]*)\u0002/);
+    const prefix = match?.[1] ?? '';
+    const body = line.slice(match?.[0].length ?? 0).split(/[\f\u000e]/).map(segment => segment
+      .split(/(\u0003<\/?(?:strong|em|ins|del)>\u0004|\u0005[^\u0006]*\u0006)/).map(part => /^[\u0003\u0005]/.test(part) ? part.slice(1, -1) : part.replace(/([\\`*_\[\]<>])/g, '\\$1')).join('')
+      .replace(/^(\s*)(#{1,6}\s|>\s|[-+*]\s|\d+[.)]\s)/, '$1\\$2')).join('\n');
+    const list = prefix.endsWith('- ') || prefix.endsWith('1. ');
+    if (body.trim()) {
+      if (result.length && !(previousList && list)) result.push('');
+      result.push(prefix + body.replaceAll('<strong>', '**').replaceAll('</strong>', '**')
+        .replaceAll('<em>', '*').replaceAll('</em>', '*')
+        .replaceAll('<del>', '~~').replaceAll('</del>', '~~'));
+      previousList = list;
+    }
+  }
+  return result.join('\n') + '\n';
 }
 interface TextFrame {
   x: number;
@@ -124,7 +247,9 @@ export function convertJtd(input: Uint8Array): { markdown: string; warnings: str
   try { file=CFB.read(Buffer.from(input),{type:'buffer'}); } catch { throw new Error('Invalid or unsupported compound file'); }
   const entry=CFB.find(file,'/DocumentText');
   if(!entry?.content) throw new Error('DocumentText stream not found; compressed or unsupported JTD');
-  let markdown = render(textUnits(unpack(Buffer.from(entry.content))));
+  const parts = unpack(Buffer.from(entry.content));
+  const words = textUnits(parts);
+  let markdown = render(words, true, readCharacterStyles(parts, words.length));
   const warnings = ['Experimental extraction: formatting, tables, images and other elements may be missing.'];
   try {
     const boxes = extractBoxTexts(file);
