@@ -1,1 +1,34 @@
-{"name":"miku-jtd2md","version":"0.1.0","type":"module","license":"Apache-2.0","engines":{"node":">=22"},"bin":{"miku-jtd2md":"dist/cli.js"},"exports":"./dist/index.js","types":"./dist/index.d.ts","files":["dist","README.md","LICENSE"],"scripts":{"build":"tsc","test":"npm run build && node --test tests/*.test.mjs"},"dependencies":{"cfb":"1.2.2"},"devDependencies":{"@types/node":"^22.0.0","typescript":"^5.9.3"}}
+{
+  "name": "miku-jtd2md",
+  "version": "0.2.0",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "miku-jtd2md": "dist/cli.js"
+  },
+  "exports": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "test": "npm run build && node --test tests/*.test.mjs",
+    "cli": "node dist/cli.js",
+    "build:bundle": "npm run build && node scripts/build-bundles.mjs",
+    "smoke:bundle": "node scripts/smoke-bundles.mjs"
+  },
+  "dependencies": {
+    "cfb": "1.2.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3"
+  }
+}

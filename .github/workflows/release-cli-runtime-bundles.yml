@@ -1,0 +1,48 @@
+name: Release CLI and runtime bundles
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.release.tag_name }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Validate release tag
+        env:
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          set -eu
+          case "$TAG_NAME" in v*) ;; *) echo 'Release tag must start with v' >&2; exit 1;; esac
+          version="${TAG_NAME#v}"
+          package_version="$(node -p "require('./package.json').version")"
+          case "$version" in "$package_version"|"$package_version".*) ;; *) echo 'Release tag does not match package version' >&2; exit 1;; esac
+          echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
+      - run: npm test
+      - run: npm run build:bundle
+      - run: npm run smoke:bundle
+      - name: Prepare release assets
+        run: |
+          set -eu
+          mkdir -p release-assets
+          cp bundle/miku-jtd2md.mjs "release-assets/miku-jtd2md-${RELEASE_VERSION}.mjs"
+          cp bundle/miku-jtd2md-runtime.mjs "release-assets/miku-jtd2md-runtime-${RELEASE_VERSION}.mjs"
+          cp bundle/miku-jtd2md-sources.tgz "release-assets/miku-jtd2md-sources-${RELEASE_VERSION}.tgz"
+          test -s "release-assets/miku-jtd2md-${RELEASE_VERSION}.mjs"
+          test -s "release-assets/miku-jtd2md-runtime-${RELEASE_VERSION}.mjs"
+          test -s "release-assets/miku-jtd2md-sources-${RELEASE_VERSION}.tgz"
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.event.release.tag_name }}
+          files: release-assets/*
