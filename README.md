@@ -116,3 +116,7 @@ npm run smoke:bundle
 miku-jtd2md は [Apache License 2.0](./LICENSE) で配布しています。
 
 JTD 形式の解析には、独立した調査に基づく [EZPZ File JTD format specification](https://github.com/ezpzfile/ezpzfile-jtd/blob/main/docs/spec/JTD-FORMAT.md) を参考にしています。ジャストシステムの公式仕様ではありません。
+
+[OpenJTD](https://github.com/OpenJTD) も、一太郎文書形式の調査と検証の参考資料です。[仕様 RFC](https://github.com/OpenJTD/spec) のうち、[RFC 0007](https://github.com/OpenJTD/spec/blob/main/rfc/0007-records-and-ruled-flow.md) は本文レコードと罫線で区切られた区間の解釈を扱います。[検証資料集](https://github.com/OpenJTD/corpus) には、ルビの有無や読みの長さを変えた JTD サンプルと、期待される観測結果があります。
+
+次に参照する資料と照合対象は [OpenJTD 調査チェックリスト](./docs/openjtd-checklist.md) にまとめています。

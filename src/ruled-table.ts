@@ -132,6 +132,40 @@ function hasBottomRule(words: number[], offset: number): boolean {
   return p > tag + 5 && (p === end || p + 2 === end);
 }
 
+// A ruled heading followed by a text-free dividing band can stay as prose.
+export function ruledHeadingEnd(words: number[], start: number): number | undefined {
+  const length = words[start + 2];
+  const tag = extendedGeometryOffset(words, start);
+  if (!isExtendedRuledParagraph(words, start, length) || words[start + 4] !== 0x20 ||
+      words[tag + 1] !== 11 || words[tag + 5] !== 19 || words[tag + 9] !== 19) return;
+
+  const width = words[tag + 2];
+  const span = (p: number, left: number, right: number) =>
+    isRuledCell(words, p) && words[p + 4] === left && words[p + 5] === right &&
+    words[p + 6] === 0xff && words[p + 8] === 12 && words[p + 10] === 0x30;
+  const heading = start + length;
+  if (width < 10 || !span(heading, 2, width - 4)) return;
+  let p = heading + 12;
+  if (!(words[p] >= 0x20)) return;
+  while (words[p] >= 0x20) p++;
+  const fieldEnd = visibleFieldEnd(words, p);
+  if (fieldEnd === undefined) return;
+  p = fieldEnd + 5;
+  if (words[p] === 0x0a) p++;
+  if (!span(p, width - 2, width) || words[p + 12] !== 0x0e) return;
+
+  const divider = p + 13;
+  const dividerLength = words[divider + 2];
+  const dividerTag = extendedGeometryOffset(words, divider);
+  if (!isExtendedRuledParagraph(words, divider, dividerLength) ||
+      words[dividerTag + 1] !== 23 || words[dividerTag + 2] !== width ||
+      words[dividerTag + 9] !== 22 || words[dividerTag + 17] !== 22) return;
+  const first = divider + dividerLength;
+  if (!span(first, 2, 6) || !span(first + 12, width - 2, width) ||
+      words[first + 24] !== 0x0e || !isRuledParagraph(words, first + 25)) return;
+  return first + 25;
+}
+
 function readRuledRows(words: number[], start: number, extra = false): { end: number; rows: RuledCell[][]; extended: boolean; boundaries: number[]; rowStarts: number[]; firstRecoveredRow?: number } | undefined {
   const rows: RuledCell[][] = [];
   let cursor = start;
@@ -635,6 +669,46 @@ function readMergedListField(words: number[], start: number): { end: number; mar
   return { end: table.rowStarts[5], markdown: renderMarkdownTable(grid, 2), recovered: false };
 }
 
+// A narrow label can continue down the left of a short list of choices.
+function readContinuedChoiceField(words: number[], start: number): { end: number; markdown: string; recovered: false } | undefined {
+  const tag = extendedGeometryOffset(words, start);
+  const firstSpan = start + words[start + 2];
+  if (words[tag + 1] !== 13 || words[tag + 5] !== 19 || words[tag + 9] !== 19 ||
+      words[firstSpan + 7] !== 2) return;
+
+  const table = readRuledRows(words, start, true);
+  if (!table?.extended || table.firstRecoveredRow !== undefined || table.rows.length < 4) return;
+
+  const count = table.boundaries[0];
+  if ((count !== 3 && count !== 5) || table.rows.length <= count) return;
+  const rows = table.rows.slice(0, count);
+  const first = rows[0];
+  if (first.length !== 2 || !rows.every((row, index) => {
+    const rowStart = table.rowStarts[index];
+    const rowTag = extendedGeometryOffset(words, rowStart);
+    const labelStart = rowStart + words[rowStart + 2];
+    const closed = index === rows.length - 1;
+    return row.length === 2 && row.every((cell, column) =>
+      cell.left === first[column].left && cell.right === first[column].right) &&
+      (words[labelStart + 7] === 2 || (count === 5 && words[labelStart + 7] === 0)) &&
+      words[rowTag + 1] === (closed ? 15 : 13) &&
+      words[rowTag + 5] === (closed ? 27 : 19) &&
+      words[rowTag + 9] === (closed ? 27 : 19) &&
+      new RegExp(`^[${index + 1}${String.fromCharCode(0xff11 + index)}][\\s　]`).test(row[1].text.trim());
+  })) return;
+  const labels = rows.map(row => row[0].text.trim());
+  if (count === 3 ? !labels[0] || !labels[1] || labels[2] :
+      labels.some((label, index) => Boolean(label) !== (index === 2))) return;
+
+  const label = labels.filter(Boolean).join('\n');
+  const choices = rows.map(row => row[1].text.trim()).join('\n');
+  return {
+    end: table.rowStarts[count],
+    markdown: renderMarkdownTable([['', ''], [escapeTableCell(label), escapeTableCell(choices)]], 2),
+    recovered: false,
+  };
+}
+
 // A final ruled strip can contain several fields with text on two physical lines.
 function readFormFooter(words: number[], start: number): { end: number; markdown: string; recovered: boolean } | undefined {
   const top = extendedGeometryOffset(words, start);
@@ -866,6 +940,76 @@ function readPrefixedGrid(words: number[], start: number): { end: number; markdo
   return { end: table.end, markdown: renderMarkdownTable(grid, 3), recovered: false };
 }
 
+// The edge bands around an isolated field carry rules but no text.
+function readEmptyFieldEdge(words: number[], start: number, width: number, side: 'top' | 'bottom'): number | undefined {
+  const length = words[start + 2];
+  const tag = start + 4;
+  const top = side === 'top';
+  if (length !== (top ? 31 : 29) || !isExtendedRuledParagraph(words, start, length) ||
+      words[tag] !== 0x8f || words[tag + 2] !== width ||
+      words[tag + 5] !== (top ? 38 : 37)) return;
+
+  const first = start + length;
+  const outerLeft = words[first + 16];
+  if (top && (outerLeft <= 2 || outerLeft >= width)) return;
+  const spans = top ? [[0, 2], [outerLeft, width]] : [[0, 2]];
+  for (const [index, [left, right]] of spans.entries()) {
+    const p = first + index * 12;
+    if (!isRuledCell(words, p) || words[p + 4] !== left || words[p + 5] !== right ||
+        words[p + 6] !== 0xff || words[p + 7] !== 0 || words[p + 8] !== 12 ||
+        words[p + 9] !== 0 || words[p + 10] !== 0x30) return;
+  }
+  const end = first + spans.length * 12;
+  if (words[end] === 0x0e) return end + 1;
+}
+
+// A standalone form line can mix a closed label span and an open value span.
+function readMixedFormLine(words: number[], start: number, edgeLeft?: number): { end: number; markdown: string; recovered: boolean } | undefined {
+  const length = words[start + 2];
+  const tag = start + 4;
+  if (!isExtendedRuledParagraph(words, start, length) || words[tag] !== 0x8f) return;
+  const geometryLength = words[tag + 1];
+  const width = words[tag + 2];
+  const trailingMargin = geometryLength === 15 && words[tag + 5] === 35;
+  const closedValue = geometryLength === 13 && words[tag + 5] === 35;
+  if (geometryLength !== 15 && !closedValue) return;
+
+  const flags = [0xff, 3, closedValue ? 3 : 0xff];
+  if (trailingMargin) flags.push(0xff);
+
+  let cursor = start + length;
+  const cells: RuledCell[] = [];
+  for (const flag of flags) {
+    if (words[cursor] !== 0x1c || words[cursor + 1] !== 0x30 ||
+        words[cursor + 2] !== 12 || words[cursor + 6] !== flag ||
+        words[cursor + 7] !== 0 || words[cursor + 8] !== 12 ||
+        words[cursor + 9] !== 0 || words[cursor + 10] !== 0x30 ||
+        words[cursor + 11] !== 0x1f) return;
+
+    const left = words[cursor + 4], right = words[cursor + 5];
+    const previous = cells.at(-1);
+    if (left >= right || (previous && left <= previous.right)) return;
+    cursor += 12;
+    let text = '';
+    while (words[cursor] >= 0x20) text += String.fromCharCode(words[cursor++]);
+    cells.push({ left, right, text });
+  }
+  const [margin, label, value, outer] = cells;
+  if (margin.left !== 0 || margin.right !== 2 || margin.text ||
+      !label.text.trim() || value.left !== label.right + 2 || words[cursor] !== 0x0e) return;
+  if (outer) {
+    if (outer.text || outer.left !== value.right + 2 || outer.right !== width ||
+        (edgeLeft !== undefined && outer.left !== edgeLeft) ||
+        words[tag + 8] !== label.right - label.left + 1) return;
+  } else if (value.right !== width - 2 || (!closedValue && !value.text.trim())) return;
+
+  return {
+    end: (closedValue ? readEmptyFieldEdge(words, cursor + 1, width, 'bottom') : undefined) ?? cursor + 1,
+    markdown: renderMarkdownTable([[escapeTableCell(label.text.trim()), escapeTableCell(value.text.trim())]], 2),
+    recovered: false,
+  };
+}
+
 export function readRuledTable(words: number[], start: number): { end: number; markdown: string; recovered: boolean } | undefined {
   const prefixed = words[start + 4] === 2 && words[start + 5] === 3 && words[start + 7] === 76;
   if (prefixed) return readPrefixedTwoColumnForm(words, start) ??
@@ -878,6 +1022,8 @@ export function readRuledTable(words: number[], start: number): { end: number; m
   if (openingFields) return openingFields;
   const mergedEntries = readMergedEntryGrid(words, start);
   if (mergedEntries) return mergedEntries;
+  const continuedChoices = readContinuedChoiceField(words, start);
+  if (continuedChoices) return continuedChoices;
   const mergedList = readMergedListField(words, start);
   if (mergedList) return mergedList;
   const footer = readFormFooter(words, start);
@@ -888,6 +1034,15 @@ export function readRuledTable(words: number[], start: number): { end: number; m
     const form = readInsetForm(words, start);
     if (form) return form;
   }
+  const width = words[start + 6];
+  const afterTop = readEmptyFieldEdge(words, start, width, 'top');
+  if (afterTop !== undefined && words[afterTop + 6] === width &&
+      words[afterTop + 9] === 35 && words[afterTop + 5] === 15) {
+    const field = readMixedFormLine(words, afterTop, words[start + words[start + 2] + 16]);
+    if (field) return field;
+  }
+  const mixedLine = readMixedFormLine(words, start);
+  if (mixedLine) return mixedLine;
   const table = readRuledRows(words, start);
   if (!table) return;
   let mergedBands = false;
