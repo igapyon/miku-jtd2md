@@ -14,7 +14,16 @@ export function convertJtd(input: Uint8Array, options?: { imagePath?: (image: Jt
   if (input.byteLength > MAX_INPUT) throw new Error('Input exceeds 64 MiB limit');
   let file: ReturnType<typeof CFB.read>;
   try { file=CFB.read(Buffer.from(input),{type:'buffer'}); } catch { throw new Error('Invalid or unsupported compound file'); }
-  const entry=CFB.find(file,'/DocumentText');
+  const rootEntry = CFB.find(file, '/DocumentText');
+  const sheets = rootEntry ? [] : file.FullPaths.flatMap((path, i) =>
+    /^[^/]+\/ObjectSheets\/DocSheet\/DOCS_[0-9]+\/DocumentText$/i.test(path) &&
+      file.FileIndex[i].type === 2 ? [file.FileIndex[i]] : []);
+  if (!rootEntry && sheets.length > 1) throw new Error('Multiple document sheets are unsupported');
+  if (!rootEntry && sheets.length === 1 && file.FullPaths.some(path =>
+    /\/(?:Frame|Note|LayoutBoxText|FigureData|EmbedItems)(?:\/|$)/i.test(path))) {
+    throw new Error('Document sheets with separate layout resources are unsupported');
+  }
+  const entry = rootEntry ?? sheets[0];
   if(!entry?.content) throw new Error('DocumentText stream not found; compressed or unsupported JTD');
   const parts = unpack(Buffer.from(entry.content));
   const words = textUnits(parts);

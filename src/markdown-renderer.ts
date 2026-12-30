@@ -2,7 +2,7 @@ import { escapeMarkdownText } from './markdown-text.js';
 import { isTextFieldEnd, readCommentReference, readParagraphAttributes, readRuby, readVisibilityChange } from './text-records.js';
 import { isHyperlinkStart, readHyperlink } from './hyperlink.js';
 import { isEmbeddedReference } from './embedded-reference.js';
-import { isRuledCell, isRuledParagraph, readRuledTable, standaloneRuledLineCell } from './ruled-table.js';
+import { isEmptyRuledBoundary, isRecoverableRuledCell, isRuledCell, isRuledParagraph, readRuledTable, standaloneRuledLineCell } from './ruled-table.js';
 
 function styleTags(flags: number): string[] {
   if (!(flags & 0x80000000)) return [];
@@ -45,6 +45,7 @@ function renderText(words: number[], {
   let prefix = '';
   let linkPending = false;
   let hasUnrenderedRuledCell = false;
+  let recoveredRuledCell = false;
   let standaloneCell: number | undefined;
   const usedNotes = new Map<number, string>();
   let openTags: string[] = [];
@@ -120,18 +121,23 @@ function renderText(words: number[], {
         continue;
       }
       if (!len || i + len > words.length || words[i + len - 1] !== 0x1f) {
-        throw new Error('Unsupported or malformed text record');
+        if (!isRecoverableRuledCell(words, i)) throw new Error('Unsupported or malformed text record');
+        recoveredRuledCell = true;
+        hasUnrenderedRuledCell = true;
+        i += len - 1;
+        continue;
       }
       if (escapeMarkdown && isRuledParagraph(words, i)) {
         const table = readRuledTable(words, i);
         if (table) {
           closeStyles();
+          if (table.recovered) recoveredRuledCell = true;
           out += `\n\u0005${table.markdown.replaceAll('\n', '\u0007')}\u0006\n`;
           i = table.end - 1;
           continue;
         }
       }
-      if (escapeMarkdown && isRuledCell(words, i) && i !== standaloneCell) {
+      if (escapeMarkdown && isRuledCell(words, i) && i !== standaloneCell && !isEmptyRuledBoundary(words, i)) {
         hasUnrenderedRuledCell = true;
       }
       if (escapeMarkdown && cls === 0x10) {
@@ -170,6 +176,9 @@ function renderText(words: number[], {
   }
   closeStyles();
   if (!escapeMarkdown) return out.replace(/\r/g, '').replace(/\n*$/, '') + '\n';
+  if (recoveredRuledCell) {
+    warnings?.push('Recovered text after a ruled cell with a damaged closing marker; check against the source.');
+  }
   if (hasUnrenderedRuledCell) {
     warnings?.push('Some ruled table cells were emitted as text; check table structure and reading order.');
   }
