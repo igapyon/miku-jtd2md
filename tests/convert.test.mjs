@@ -748,6 +748,43 @@ test('joins a narrow vertical heading only between horizontal rules', () => {
   assert.doesNotMatch(convert([top, ...body, row('A', '', true)]), /↑M↑/);
 });
 
+function convertTwoColumnLabel(lastLine) {
+  const cell = (left, right, text) => [left, right, Array.from(text, c => c.charCodeAt(0))];
+  const row = (label, items, closed = false) => extendedRow([], [
+    cell(2, 10, label),
+    ...[12, 20, 28, 36].map((left, i) => cell(left, left + 6, items[i] ?? '')),
+  ], closed);
+  const headings = ['商品名', '販売数', '仕入量', '在庫数'];
+  const rows = [
+    ...[0, 1, 2].map(i => row('', headings.map(title => title[i]))),
+    row('', []), row('地域', [], true),
+    row('　　', 'A'), row('東千', 'B'), row('京葉', 'C'), row(lastLine, 'D', true),
+  ];
+  return convertJtd(fixture(String.fromCharCode(...rows.flat()))).markdown;
+}
+
+test('reads two vertical label columns top to bottom, left column first', () => {
+  const markdown = convertTwoColumnLabel('都県');
+  assert.deepEqual(markdown.trimEnd().split('\n').slice(2), [
+    '| 東京都千葉県 | A |  |  |  |',
+    '| ↑M↑ | B |  |  |  |',
+    '| ↑M↑ | C |  |  |  |',
+    '| ↑M↑ | D |  |  |  |',
+  ]);
+});
+
+for (const [column, lastLine] of [['left', '　県'], ['right', '都　']]) {
+  test(`keeps vertical label rows separate when the ${column} column has only two characters`, () => {
+    const markdown = convertTwoColumnLabel(lastLine);
+    assert.deepEqual(markdown.trimEnd().split('\n').slice(2), [
+      '| 　　 | A |  |  |  |',
+      '| 東千 | B |  |  |  |',
+      '| 京葉 | C |  |  |  |',
+      `| ${lastLine} | D |  |  |  |`,
+    ]);
+  });
+}
+
 test('excludes an empty double border row from the vertical heading', () => {
   const row = (letter, label) => extendedRow([], [
     [0, 8, []], [12, 16, letter ? [letter.charCodeAt(0)] : []],
