@@ -2,7 +2,7 @@ import { escapeMarkdownText } from './markdown-text.js';
 import { isTextFieldEnd, readCommentReference, readParagraphAttributes, readRuby, readVisibilityChange } from './text-records.js';
 import { isHyperlinkStart, readHyperlink } from './hyperlink.js';
 import { isEmbeddedReference } from './embedded-reference.js';
-import { isEmptyRuledBoundary, isRecoverableRuledCell, isRuledCell, isRuledParagraph, readRuledTable, standaloneRuledLineCell } from './ruled-table.js';
+import { ruledHeadingEnd, isEmptyRuledBoundary, isRecoverableRuledCell, isRuledCell, isRuledParagraph, readRuledTable, standaloneRuledLineCell } from './ruled-table.js';
 
 function styleTags(flags: number): string[] {
   if (!(flags & 0x80000000)) return [];
@@ -27,6 +27,7 @@ interface RenderOptions {
   figureLines?: ReadonlySet<number>;
   imagePaths?: ReadonlyMap<number, string>;
   notes?: ReadonlyMap<number, string>;
+  locatedBoxes?: Map<number, string>;
   table?: { offset: number; markdown: string };
 }
 
@@ -39,14 +40,16 @@ export function renderPlainText(words: number[]): string {
 }
 
 function renderText(words: number[], {
-  escapeMarkdown = true, styles, imagePaths, figureLines, notes, table, warnings,
+  escapeMarkdown = true, styles, imagePaths, figureLines, notes, table, warnings, locatedBoxes,
 }: RenderOptions): string {
   let out = '', hide = false;
   let prefix = '';
   let linkPending = false;
-  let hasUnrenderedRuledCell = false;
+  let unrenderedRuledSpans = 0;
+  let unrenderedSpansFollowedByText = 0;
   let recoveredRuledCell = false;
   let standaloneCell: number | undefined;
+  let headingEnd = 0;
   const usedNotes = new Map<number, string>();
   let openTags: string[] = [];
   function flushPrefix() {
@@ -72,7 +75,12 @@ function renderText(words: number[], {
         i = comment.end - 1;
         continue;
       }
-      if (table?.offset === i) {
+      const box = locatedBoxes?.get(i);
+      if (box !== undefined) {
+        closeStyles();
+        out += `\n\u0005${box.replaceAll('\n', '\u0007')}\u0006\n`;
+        locatedBoxes?.delete(i);
+      } else if (table?.offset === i) {
         closeStyles();
         out += `\n\u0005${table.markdown.trimEnd().replaceAll('\n', '\u0007')}\u0006\n`;
       } else if (escapeMarkdown && figureLines?.has(i)) {
@@ -123,11 +131,12 @@ function renderText(words: number[], {
       if (!len || i + len > words.length || words[i + len - 1] !== 0x1f) {
         if (!isRecoverableRuledCell(words, i)) throw new Error('Unsupported or malformed text record');
         recoveredRuledCell = true;
-        hasUnrenderedRuledCell = true;
+        unrenderedRuledSpans++;
         i += len - 1;
         continue;
       }
       if (escapeMarkdown && isRuledParagraph(words, i)) {
+        headingEnd = ruledHeadingEnd(words, i) ?? headingEnd;
         const table = readRuledTable(words, i);
         if (table) {
           closeStyles();
@@ -137,8 +146,18 @@ function renderText(words: number[], {
           continue;
         }
       }
-      if (escapeMarkdown && isRuledCell(words, i) && i !== standaloneCell && !isEmptyRuledBoundary(words, i)) {
-        hasUnrenderedRuledCell = true;
+      if (escapeMarkdown && i >= headingEnd && isRuledCell(words, i) && i !== standaloneCell && !isEmptyRuledBoundary(words, i)) {
+        unrenderedRuledSpans++;
+        if (!hide) {
+          // Inspect only literal text immediately after the declaration.
+          // Inline records and line breaks need separate ownership analysis.
+          for (let next = i + len; words[next] >= 0x20; next++) {
+            if (String.fromCharCode(words[next]).trim()) {
+              unrenderedSpansFollowedByText++;
+              break;
+            }
+          }
+        }
       }
       if (escapeMarkdown && cls === 0x10) {
         standaloneCell = standaloneRuledLineCell(words, i);
@@ -179,8 +198,13 @@ function renderText(words: number[], {
   if (recoveredRuledCell) {
     warnings?.push('Recovered text after a ruled cell with a damaged closing marker; check against the source.');
   }
-  if (hasUnrenderedRuledCell) {
-    warnings?.push('Some ruled table cells were emitted as text; check table structure and reading order.');
+  if (unrenderedRuledSpans > 0) {
+    // A source span can describe an empty boundary, so its presence does not
+    // imply that cell text was emitted outside the table.
+    warnings?.push(
+      `Some ruled table cells or boundaries were not represented in Markdown tables (${unrenderedRuledSpans} source spans); ` +
+      `${unrenderedSpansFollowedByText} immediately followed by visible plain text. Check table structure and reading order.`,
+    );
   }
   return renderBlocks(out, usedNotes);
 }

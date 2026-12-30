@@ -1,7 +1,7 @@
 import { escapeMarkdownText } from './markdown-text.js';
 import CFB from 'cfb';
 import { frameRecords } from './frames.js';
-import { findOnlyEmbeddedReference } from './embedded-reference.js';
+import { findOnlyEmbeddedReference, isEmbeddedReference } from './embedded-reference.js';
 import { renderPlainText } from './markdown-renderer.js';
 import { escapeTableCell, renderMarkdownTable } from './markdown-table.js';
 import { signature, textUnits, unpack } from './text-stream.js';
@@ -29,13 +29,15 @@ function readTextFrames(file: ReturnType<typeof CFB.read>): TextFrame[] {
   return frames;
 }
 
-function extractBoxTexts(file: ReturnType<typeof CFB.read>): string[] {
+function extractBoxTexts(file: ReturnType<typeof CFB.read>): { boxes: string[]; sparse: boolean } {
   const entry = CFB.find(file, '/LayoutBoxText');
-  if (!entry?.content) return [];
-  return unpack(Buffer.from(entry.content)).map(part => {
+  if (!entry?.content) return { boxes: [], sparse: false };
+  const parts = unpack(Buffer.from(entry.content), { sparseIds: true });
+  const boxes = Array.from(parts, part => {
     if (!part || !signature(part, 'TextV.01')) return '';
     return renderPlainText(textUnits([part])).trim();
   });
+  return { boxes, sparse: parts.filter(Boolean).length !== parts.length };
 }
 
 // Only recognize a complete grid of non-overlapping boxes inside one empty frame.
@@ -69,20 +71,49 @@ function renderBoxGrid(texts: string[], frames: TextFrame[]): { markdown: string
   return { markdown: renderMarkdownTable(rows, rows[0].length) + '\n', fillsFrame };
 }
 
+function locateSparseBoxes(
+  boxes: string[], frames: TextFrame[], words: number[],
+): Map<number, string> | undefined {
+  const frameIds = new Set(frames.map(frame => frame.index));
+  if (frameIds.size !== frames.length) return;
+  const offsets = new Map<number, number>();
+  for (let offset = 0; offset < words.length; offset++) {
+    if (!isEmbeddedReference(words, offset)) continue;
+    const id = words[offset + 8] + words[offset + 9] * 65536;
+    if (!boxes[id]) continue;
+    if (offsets.has(id) || !frameIds.has(id)) return;
+    offsets.set(id, offset);
+  }
+
+  const located = new Map<number, string>();
+  for (const [id, text] of boxes.entries()) {
+    if (!text) continue;
+    const offset = offsets.get(id);
+    if (offset === undefined) return;
+    located.set(offset, escapeMarkdownText(text));
+  }
+  return located;
+}
+
 export function renderTextBoxes(
   file: ReturnType<typeof CFB.read>,
   words: number[],
   warnings: string[],
-): { appended: string; table?: { offset: number; markdown: string } } {
+): { appended: string; table?: { offset: number; markdown: string }; located?: Map<number, string> } {
   try {
-    const boxes = extractBoxTexts(file);
+    const { boxes, sparse } = extractBoxTexts(file);
     if (!boxes.some(Boolean)) return { appended: '' };
 
     const frames = readTextFrames(file);
-    const grid = renderBoxGrid(boxes, frames);
+    if (sparse && !CFB.find(file, '/EmbedItems/EmbeddingInfo')) {
+      const located = locateSparseBoxes(boxes, frames, words);
+      if (located) return { appended: '', located };
+    }
+    const grid = sparse ? undefined : renderBoxGrid(boxes, frames);
     if (!grid) {
       const appended = '\n' + boxes.filter(Boolean).map(escapeMarkdownText).join('\n\n') + '\n';
-      warnings.push('Text boxes are appended in storage order; their original position and table structure are not preserved.');
+      const order = sparse ? 'part ID order' : 'storage order';
+      warnings.push(`Text boxes are appended in ${order}; their original position and table structure are not preserved.`);
       return { appended };
     }
 

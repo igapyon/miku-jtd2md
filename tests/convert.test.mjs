@@ -50,6 +50,101 @@ test('reconstructs the table grid and merged cell from a real JTD fixture', asyn
 });
 
 
+test('renders an isolated ruled field and preserves text when the span pattern changes', () => {
+  const units = (...words) => String.fromCharCode(...words);
+  const header = units(28, 16, 27, 0, 0x8f, 15, 160, 0, 3, 43, 0, 8, 43,
+    27, 0, 8, 106, 8, 1, 19, 0, 65535, 0, 27, 0, 16, 31);
+  const span = (left, right, flag) => units(28, 48, 12, 0, left, right, flag, 0, 12, 0, 48, 31);
+  const convert = flag => convertJtd(fixture(
+    header + span(0, 2, 255) + span(6, 48, flag) + '項目' + span(50, 158, 255) + '値' +
+    units(14) + '後続の本文',
+  ));
+
+  const restored = convert(3);
+  assert.match(restored.markdown, /\| 項目 \| 値 \|\n\| --- \| --- \|\n\n後続の本文/);
+  assert.deepEqual(restored.warnings, []);
+
+  const fallback = convert(0);
+  assert.match(fallback.markdown, /項目値\n後続の本文/);
+  assert.doesNotMatch(fallback.markdown, /\| --- \|/);
+  assert.match(fallback.warnings.join('\n'), /ruled table cells or boundaries/);
+});
+
+test('keeps the blank value in an isolated closed ruled field', () => {
+  const header = [28, 16, 25, 0, 0x8f, 13, 160, 0, 3, 35, 0, 0, 33,
+    19, 0, 0, 118, 19, 0, 65535, 0, 25, 0, 16, 31];
+  const span = (left, right, flag) => [28, 48, 12, 0, left, right, flag, 0, 12, 0, 48, 31];
+  const row = String.fromCharCode(...header, ...span(0, 2, 255), ...span(6, 38, 3)) +
+    '番号' + String.fromCharCode(...span(40, 158, 3), 14);
+  const { markdown, warnings } = convertJtd(fixture(row + '備考'));
+  assert.match(markdown, /\| 番号 \|  \|\n\| --- \| --- \|\n\n備考/);
+  assert.deepEqual(warnings, []);
+});
+
+test('groups a continued choice field only when the numbered rows match', () => {
+  const units = (...words) => String.fromCharCode(...words);
+  const open = [0x8f, 13, 164, 0, 0, 19, 0, 0, 16, 19, 0, 0, 142, 19, 0];
+  const closed = [0x8f, 15, 164, 0, 0, 27, 0, 8, 16, 27, 0, 8, 138, 8, 3, 19, 0];
+  const pitch = [0x20, 4, 9, 150, 9, 150];
+  const span = (left, right, flag, continuation) =>
+    units(28, 48, 12, 0, left, right, flag, continuation, 12, 0, 48, 31);
+  function row(label, value, { bottom = false, continuation = 2 } = {}) {
+    const geometry = bottom ? [...pitch, ...closed] : open;
+    const length = geometry.length + 10;
+    return units(28, 16, length, 0, ...geometry, 65535, 0, length, 0, 16, 31) +
+      span(2, 18, 255, continuation) + label + span(20, 162, 0, 2) + value + units(14);
+  }
+  function form(labels, values) {
+    return convertJtd(fixture(labels.map((label, index) => row(label, values[index], {
+      bottom: index === labels.length - 1,
+      continuation: labels.length === 5 && index === 1 ? 0 : 2,
+    })).join('') + row('次の欄', '後続') + '最後の本文'));
+  }
+
+  const three = form(['分類の', '種類', ''], ['1　甲', '2　乙', '3　丙']);
+  assert.match(three.markdown, /\| 分類の<br>種類 \| 1　甲<br>2　乙<br>3　丙 \|/);
+  assert.match(three.markdown, /次の欄[\s\S]*後続[\s\S]*最後の本文/);
+
+  const five = form(['', '', '区分', '', ''], ['1　甲', '2　乙', '3　丙', '4　丁', '5　戊']);
+  assert.match(five.markdown, /\| 区分 \| 1　甲<br>2　乙<br>3　丙<br>4　丁<br>5　戊 \|/);
+
+  const fallback = form(['分類の', '種類', ''], ['1　甲', '4　乙', '3　丙']);
+  assert.doesNotMatch(fallback.markdown, /分類の<br>種類/);
+  for (const text of ['分類の', '種類', '1　甲', '4　乙', '3　丙', '後続']) {
+    assert.ok(fallback.markdown.includes(text));
+  }
+});
+
+test('places sparse text boxes at unique body references and preserves ambiguous ones', () => {
+  const boxId = 5;
+  const ref = String.fromCharCode(28, 0, 14, 0, 48, 65535, 0x507, 18, boxId, 0, 14, 0, 0, 31);
+  const boxFile = CFB.read(fixture('写真説明'), { type: 'buffer' });
+  const boxStore = Buffer.from(CFB.find(boxFile, '/DocumentText').content);
+  const directory = 20 + boxStore.readUInt32BE(12) * boxStore.readUInt32BE(16);
+  boxStore.writeUInt32BE(boxId, directory);
+
+  const frame = Buffer.alloc(68);
+  frame.writeUInt16BE(0x102, 8);
+  frame.writeUInt16BE(56, 10);
+  frame.writeUInt32BE(boxId, 12);
+  frame.writeUInt16BE(2, 16);
+
+  function convert(body) {
+    const file = CFB.read(fixture(body), { type: 'buffer' });
+    CFB.utils.cfb_add(file, '/LayoutBoxText', boxStore);
+    CFB.utils.cfb_add(file, '/Frame', frame);
+    return convertJtd(CFB.write(file, { type: 'buffer' }));
+  }
+
+  const located = convert('前' + ref + '後');
+  assert.equal(located.markdown, '前\n\n写真説明\n\n後\n');
+  assert.deepEqual(located.warnings, []);
+
+  const ambiguous = convert('前' + ref + '中' + ref + '後');
+  assert.equal(ambiguous.markdown, '前中後\n\n写真説明\n');
+  assert.match(ambiguous.warnings.join('\n'), /appended in part ID order/);
+});
+
 test('recovers headings and list structure from converted JTD fixtures', async () => {
  const { readFile } = await import('node:fs/promises');
  const examples = [

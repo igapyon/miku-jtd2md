@@ -1,7 +1,7 @@
 import { u32 } from './binary.js';
 
 export function signature(b: Buffer, s: string): boolean { return b.subarray(0, 8).toString('ascii') === s; }
-export function unpack(source: Buffer): Buffer[] {
+export function unpack(source: Buffer, { sparseIds = false } = {}): Buffer[] {
   if (!signature(source, 'SsmgV.01')) throw new Error('Unsupported DocumentText format');
 
   const headerSize = 20;
@@ -16,6 +16,7 @@ export function unpack(source: Buffer): Buffer[] {
 
   let offset = headerSize + blockCount * blockSize;
   const parts: Buffer[] = [];
+  const idLimit = sparseIds ? 65536 : partCount;
   for (let index = 0; index < partCount; index++) {
     const id = u32(source, offset);
     const byteLength = u32(source, offset + 8);
@@ -23,7 +24,7 @@ export function unpack(source: Buffer): Buffer[] {
     const repeatedCount = u32(source, offset + 16);
     offset += entrySize;
 
-    if (id >= partCount || parts[id] || referenceCount !== repeatedCount ||
+    if (id >= idLimit || parts[id] || referenceCount !== repeatedCount ||
         referenceCount > blockCount || byteLength > referenceCount * blockSize ||
         offset + referenceCount * 4 > source.length) {
       throw new Error('Invalid block directory');
@@ -38,7 +39,7 @@ export function unpack(source: Buffer): Buffer[] {
     }
     parts[id] = Buffer.concat(chunks).subarray(0, byteLength);
   }
-  if (!parts[0]) throw new Error('Missing text stream');
+  if (!sparseIds && !parts[0]) throw new Error('Missing text stream');
   return parts;
 }
 

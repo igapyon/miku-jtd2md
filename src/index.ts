@@ -33,15 +33,20 @@ export function convertJtd(input: Uint8Array, options?: { imagePath?: (image: Jt
     ? extractImages(file, image => options.imagePath!(image), warnings)
     : { images: [], imagePaths: new Map<number, string>() };
   const figureLines = readFigureLines(file, words, notices, warnings);
-  const { appended, table } = renderTextBoxes(file, words, warnings);
-  const markdown = renderMarkdown(words, {
+  const { appended, table, located } = renderTextBoxes(file, words, warnings);
+  let markdown = renderMarkdown(words, {
     styles: readCharacterStyles(parts, words.length),
     imagePaths,
     figureLines,
     notes: readNotes(file),
     warnings,
     table,
+    locatedBoxes: located,
   }) + appended;
+  if (located?.size) {
+    warnings.push('Text boxes with skipped body references are appended at the end.');
+    markdown += '\n' + [...located.values()].join('\n\n') + '\n';
+  }
   if (figureLines.size) {
     notices.push('Horizontal vector lines are represented by short text strokes at their body references; size and position are approximate.');
   }
