@@ -6,6 +6,13 @@ function imageFilename(image: JtdImage): string {
   return `image${image.index + 1}.${image.extension}`;
 }
 
+function imageMediaType(image: JtdImage): string {
+  if (image.extension === 'jpg') return 'image/jpeg';
+  if (image.extension === 'png') return 'image/png';
+  if (image.extension === 'gif') return 'image/gif';
+  throw new Error(`Unsupported image extension: ${image.extension}`);
+}
+
 export function imageMarkdownPath(image: JtdImage, assetsDir: string, markdownPath?: string): string {
   const target = resolve(assetsDir, imageFilename(image));
   const markdownDir = markdownPath ? dirname(resolve(markdownPath)) : process.cwd();
@@ -67,7 +74,7 @@ export async function writeOutputFiles({
         kind: 'image',
         sourcePath: `EmbedItems/Embedding ${image.index + 1}/Contents`,
         path: imageFilename(image),
-        mediaType: image.extension === 'jpg' ? 'image/jpeg' : 'image/png',
+        mediaType: imageMediaType(image),
         size: image.data.byteLength,
       }));
       for (const image of images) {

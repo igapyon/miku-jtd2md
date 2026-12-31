@@ -4,7 +4,8 @@ JTD 原本と Markdown の差が見つかったときに、読む資料と確認
 
 ## 次に見る
 
-- [ ] **抽出できない挿入画像。** 該当するJTDが見つかったら、RFC 0009 を手がかりに格納形式と本文参照を調べる。[仕様RFC一覧](https://github.com/OpenJTD/spec#shared-rfcs)
+- [ ] **未対応の挿入画像形式・格納経路。** RFC 0009 を手がかりに、該当するJTDで格納形式と本文参照を調べる。[仕様RFC一覧](https://github.com/OpenJTD/spec#shared-rfcs)
+  [RFC 0009](https://github.com/OpenJTD/spec/blob/main/rfc/0009-embedded-payloads.md) はJPEG・PNG・GIF・BMPの検出候補と複数の埋め込みパスを記録する一方、シグネチャ一致は画像全体の検証やJTD固有の保存形式の証明ではないと明記している。公開206 URLとローカル試料18パスを重複除外した222入力では追加の画像入り原本は見つからなかった。その後、外部JTD試料の `/EmbedItems/Embedding 1/Contents` と `Embedding 2/Contents` からGIF89aを抽出し、本文参照ID 0・1へのリンクを確認した。別試料では画像ストレージ番号と本文参照IDが異なり、`/EmbedItems/EmbeddingInfo` のFrame ID対応が必要と分かったため、現行実装はその対応表を使う。2点のGIFを本文リンクまで確認した。試料は配布条件に従いローカル解析だけに使い、リポジトリへ収録していない。`/HtmlAdditionalData` はページ背景であり、同経路のJPEGは用紙全体に伸張されるため、インライン画像として扱わない。[JTD形式調査メモ](https://github.com/ezpzfile/ezpzfile-jtd/blob/main/docs/spec/JTD-FORMAT.md) EZPZ File JTD READMEは画像・縦書き・大きな文書などを含む追加111件の検証セットに触れるが、公開manifestで取得先を確認できるのは基本95件で、追加セットの出所は未確認である。[EZPZ README](https://github.com/ezpzfile/ezpzfile-jtd)、[公開corpus manifest](https://raw.githubusercontent.com/ezpzfile/ezpzfile-jtd/main/corpus/manifest.tsv)。BMPやその他の未確認形式は、実文書で画像全体と本文参照を確かめるまで未対応とする。
 - [ ] **罫線表の未復元箇所。** 次に問題が出た帳票で RFC 0007 を引き、親宣言、区間の開始と終了、行末、継続の値を比較する。選択欄や空欄の前後を原本PDFと照合し、どこまで同じ表に属するかを確かめる。[RFC 0007](https://github.com/OpenJTD/spec/blob/main/rfc/0007-records-and-ruled-flow.md)
 画像まわりの今回の対象外は、ベクターデータからの図形描画と、編集可能なOLE埋め込みオブジェクトおよびその表示用データです。
 

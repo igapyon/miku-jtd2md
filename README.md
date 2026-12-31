@@ -27,7 +27,7 @@ node ./miku-jtd2md.mjs ./sample.jtd --out ./result/sample.md --assets-dir ./resu
 | 出力先 | 内容 |
 | --- | --- |
 | `result/sample.md` | 本文と、画像の参照位置に挿入した相対リンク |
-| `result/images/` | 取り出せた JPEG・PNG と、格納元・ファイル名・形式・バイト数を記載した `manifest.json` |
+| `result/images/` | 取り出せた JPEG・PNG・GIF と、格納元・ファイル名・形式・バイト数を記載した `manifest.json` |
 | `result/summary.txt` | Markdown のバイト数、警告件数、注意事項、個別の警告 |
 
 `--assets-dir` には新しいディレクトリを指定します。画像リンクは Markdown ファイルの位置が基準なので、画像と一緒に共有するときは `result/` ごと渡せます。

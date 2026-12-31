@@ -31,7 +31,7 @@ OPTIONS
 OUTPUTS
   Markdown with YAML metadata by default. Supported tables are placed
   at their detected position, or appended when the position is unknown.
-  With --assets-dir, supported JPEG and PNG images are exported with a
+  With --assets-dir, supported JPEG, PNG and GIF images are exported with a
   manifest. Links are relative to --out, or to the current directory for
   stdout. Extraction is experimental. Check the result against the source.
 

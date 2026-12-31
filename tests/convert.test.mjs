@@ -11,6 +11,16 @@ function fixture(text) {
  const blocks=Math.ceil(t.length/256), n=20+blocks*256+20+blocks*4+4, s=Buffer.alloc(n);s.write('SsmgV.01');s.writeUInt32BE(1,8);s.writeUInt32BE(256,12);s.writeUInt32BE(blocks,16);t.copy(s,20);let p=20+blocks*256;s.writeUInt32BE(t.length,p+8);s.writeUInt32BE(blocks,p+12);s.writeUInt32BE(blocks,p+16);for(let i=0;i<blocks;i++)s.writeUInt32BE(i,p+20+4*i);
  const f=CFB.utils.cfb_new();CFB.utils.cfb_add(f,'/DocumentText',s);return CFB.write(f,{type:'buffer'});
 }
+function gif89a() {
+ return Buffer.from([
+  ...Buffer.from('GIF89a'),
+  1, 0, 1, 0, 0x80, 0, 0,
+  0, 0, 0, 255, 255, 255,
+  0x21, 0xfe, 3, 0x41, 0x42, 0x43, 0,
+  0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0,
+  2, 2, 0x44, 0x01, 0, 0x3b,
+ ]);
+}
 test('extracts Japanese text and paragraphs from synthetic JTD stream',()=>{const r=convertJtd(fixture('こんにちは\n世界'));assert.equal(r.markdown,'こんにちは\n\n世界\n');assert.deepEqual(r.warnings, []);assert.deepEqual(r.notices, []);});
 test('reads a single document sheet and rejects ambiguous sheet contents', () => {
  const source = CFB.read(fixture('帳票の本文'), { type: 'buffer' });
@@ -188,6 +198,21 @@ test('extracts embedded images in their text positions when requested', () => {
  assert.equal(result.images.length, 2);
  assert.match(result.markdown, /!\[\]\(assets\/image1\.jpg\)[\s\S]*After image with alt text\.[\s\S]*!\[\]\(assets\/image2\.png\)[\s\S]*After image/);
  assert.deepEqual([...result.images[1].data.slice(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+});
+
+test('extracts a structurally complete GIF from an embedded payload wrapper', () => {
+ const input = readFileSync(new URL('./fixtures/jtd/word-image-alt-text-basic-02.jtd', import.meta.url));
+ const file = CFB.read(input, { type: 'buffer' });
+ const entry = CFB.find(file, '/EmbedItems/Embedding 2/Contents');
+ const gif = gif89a();
+ entry.content = Buffer.concat([Buffer.from('09000100', 'hex'), gif, Buffer.alloc(48)]);
+ const result = convertJtd(CFB.write(file, { type: 'buffer' }), {
+  imagePath: image => `assets/image${image.index + 1}.${image.extension}`,
+ });
+ assert.deepEqual(result.images.map(image => image.extension), ['jpg', 'gif']);
+ assert.deepEqual(result.images[1].data, gif);
+ assert.match(result.markdown, /!\[\]\(assets\/image1\.jpg\)[\s\S]*!\[\]\(assets\/image2\.gif\)[\s\S]*After image/);
+ assert.deepEqual(result.warnings, []);
 });
 
 test('restores comment references and bodies from an imported JTD', () => {
@@ -1078,11 +1103,8 @@ test('reports an unsupported image payload while preserving other images and bod
   const original = convertJtd(input, { imagePath: image => `assets/${image.index}.${image.extension}` });
   const file = CFB.read(input, { type: 'buffer' });
   const entry = CFB.find(file, '/EmbedItems/Embedding 2/Contents');
-  // Replace the payload with a GIF header in a length-prefixed envelope.
-  const bytes = Buffer.alloc(10);
-  bytes.writeUInt32LE(6);
-  bytes.write('GIF89a', 4);
-  entry.content = bytes;
+  // Keep the complete image blocks but remove the GIF trailer.
+  entry.content = Buffer.concat([Buffer.from('09000100', 'hex'), gif89a().subarray(0, -1), Buffer.alloc(48)]);
   const result = convertJtd(CFB.write(file, { type: 'buffer' }), {
     imagePath: image => `assets/${image.index}.${image.extension}`,
   });
@@ -1561,38 +1583,395 @@ test('keeps stacked labels and entered values within the three bands of a six-co
   }
 });
 
-test('reconstructs the high-pressure-gas chief supervisor appointment notice', () => {
+function gasLine(columns, texts = [], closed = false) {
+  const geometry = [143, 7 + 4 * columns.length, 160, 0, 1,
+    ...columns.flatMap(([left, right]) => [35, 0, closed ? 8 : 0, right - left]), 35, 0, 0, 0];
+  const size = 16 + geometry.length;
+  const cells = columns.flatMap(([left, right], i) => [28, 48, 12, 0, left, right, 255, 0, 12, 0, 48, 31,
+    ...Array.from(texts[i] ?? '', char => char.charCodeAt(0))]);
+  return [28, 16, size, 0, 32, 4, 6, 0, 6, 0, ...geometry, 65535, 0, size, 0, 16, 31, ...cells, 14];
+};
+
+test('reconstructs the gas manufacturing permit form around its disqualification section', () => {
+  const top = [[4, 68], [72, 88], [92, 116], [120, 156]];
+  const pair = [[4, 48], [52, 156]];
+  const reason = [[4, 36], [40, 128], [132, 156]];
+  const contact = [[4, 36], [40, 54], [56, 104], [108, 116], [120, 156]];
+  const contactLine = [[4, 36], [40, 54], [56, 156]];
+  const rows = [
+    gasLine(top, ['', '※', '×整理番号', '']), gasLine([[4, 68], [72, 88]], ['', '一般']),
+    gasLine(top, ['', '', '×審査結果', '']), gasLine([[4, 68], [72, 88]], ['高圧ガス製造許可申請書', '液石']),
+    gasLine(top, ['', '', '×受理年月日', '年　　月　　日']),
+    gasLine([[4, 68], [72, 88]], ['', '特定']), gasLine(top, ['', '', '×許可番号', ''], true),
+    gasLine(pair, ['名称', '']), gasLine(pair, ['(事業所の名称を含む｡)', ''], true),
+    gasLine(pair, ['', '〒']), gasLine(pair, ['', '']), gasLine(pair, ['事務所(本社)所在地', '']),
+    gasLine(pair, ['', 'TEL　　　　　　　　　　FAX'], true), gasLine(pair, ['', '〒']),
+    gasLine(pair, ['', '']), gasLine(pair, ['事業所所在地', '']),
+    gasLine(pair, ['', 'TEL　　　　　　　　　　FAX'], true), gasLine(pair, ['製造する', '']),
+    gasLine(pair, ['', '']), gasLine(pair, ['高圧ガスの種類', ''], true),
+    gasLine(reason, ['', '1.　高圧ガス保安法第38条第１項の規定により許', '']),
+    gasLine(reason, ['', '可を取り消され、取消しの日から２年を経過し', '']),
+    gasLine(reason, ['', 'ない者', '']), gasLine([[4, 36]], ['']),
+    gasLine(reason, ['', '2.　この法律又はこの法律に基づく命令の規定に', '']),
+    gasLine(reason, ['欠格事由に', '違反し、罰金以上の刑に処せられ、その執行を', '']),
+    gasLine(reason, ['', '終わり、又は執行を受けることがなくなった日', '']),
+    gasLine(reason, ['関する事項', 'から２年を経過しない者', '']), gasLine([[4, 36]], ['']),
+    gasLine(reason, ['', '3.　成年被後見人', '']), gasLine([[4, 36]], ['']),
+    gasLine(reason, ['', '4.　法人であって、その業務を行う役員のうちに', '']),
+    gasLine(reason, ['', '前三号のいずれかに該当する者があるもの', ''], true),
+    gasLine(contact, ['', '所属', '安全課', '氏名', '山田']), gasLine([[4, 36]], ['連絡先']),
+    gasLine(contactLine, ['', '電話', '03-0000-0000']),
+    gasLine(contactLine, ['', 'e-mail', 'office@example.jp'], true),
+  ];
+  const result = convertJtd(fixture(String.fromCharCode(...rows.flat(), 90)));
+  assert.deepEqual(result.warnings, []);
+  assert.ok(result.markdown.includes('高圧ガス製造許可申請書'));
+  assert.ok(result.markdown.includes('| 項目 | 記入欄 |'));
+  assert.ok(result.markdown.includes('| 製造する<br>高圧ガスの種類 |  |'));
+  assert.ok(result.markdown.includes('欠格事由に関する事項\n\n| 内容 | 記入欄 |'));
+  const disqualificationRows = result.markdown.split('欠格事由に関する事項\n\n')[1].split('\n\n')[0].split('\n');
+  assert.equal(disqualificationRows.length, 6);
+  assert.ok(disqualificationRows[2].includes('1.　高圧ガス保安法第38条第１項') && disqualificationRows[2].endsWith('|  |'));
+  assert.ok(disqualificationRows[2].includes('ない者 |  |'));
+  assert.ok(disqualificationRows[3].includes('2.') && disqualificationRows[3].includes('この法律又はこの法律に基づく命令') &&
+    disqualificationRows[3].includes('から２年を経過しない者 |  |'));
+  assert.ok(disqualificationRows[4].includes('| 3.　成年被後見人 |  |'));
+  assert.ok(disqualificationRows[5].includes('| 4.　法人であって、その業務を行う役員のうちに') &&
+    disqualificationRows[5].endsWith('|  |'));
+  assert.ok(disqualificationRows[5].includes('前三号のいずれかに該当する者があるもの |  |'));
+  for (const expected of [
+    '| 所属 | 安全課 |', '| 氏名 | 山田 |', '| 電話 | 03-0000-0000 |',
+    '| e-mail | office@example.jp |',
+  ]) assert.ok(result.markdown.includes(expected), `missing ${expected}`);
+  assert.ok(result.markdown.endsWith('Z\n'));
+});
+
+test('splits the gas disqualification and contact sections into their source columns', () => {
+  const reasons = [[4, 36], [40, 128], [132, 156]];
+  const contacts = [[4, 36], [40, 52], [56, 104], [108, 116], [120, 156]];
+  const contactLine = [[4, 36], [40, 52], [56, 156]];
+  const rows = [
+    gasLine(reasons, ['', '1　高圧ガス保安法第38条第１項の規定により許', '']),
+    gasLine(reasons, ['', '可を取り消され、取消しの日から２年を経過し', '']),
+    gasLine(reasons, ['', 'ない者', '']),
+    gasLine([[4, 36]], ['欠格事由に']),
+    gasLine(reasons, ['', '2　この法律又はこの法律に基づく命令の規定に', '']),
+    gasLine(reasons, ['関する事項', '違反し、罰金以上の刑に処せられ、その執行を', '']),
+    gasLine(reasons, ['', '終わり、又は執行を受けることがなくなった日', '']),
+    gasLine(reasons, ['', 'から２年を経過しない者', '']),
+    gasLine([[4, 36]], ['']),
+    gasLine(reasons, ['', '3　成年被後見人', '有']),
+    gasLine([[4, 36]], ['']),
+    gasLine(reasons, ['', '4　法人であって、その業務を行う役員のうちに', '']),
+    gasLine(reasons, ['', '前三号のいずれかに該当する者があるもの', ''], true),
+    gasLine(contacts, ['', '所属', '安全課', '氏名', '山田']),
+    gasLine([[4, 36]], ['連絡先']),
+    gasLine(contactLine, ['', '電話', '03-0000-0000'], false),
+    gasLine(contactLine, ['', 'e-mail', 'office@example.jp'], true),
+  ];
+  const result = convertJtd(fixture(String.fromCharCode(...rows.flat(), 90)));
+  assert.deepEqual(result.warnings, []);
+  assert.match(result.markdown, /欠格事由に関する事項\n\n\| 内容 \| 記入欄 \|/);
+  const disqualificationRows = result.markdown.split('欠格事由に関する事項\n\n')[1].split('\n\n')[0].split('\n');
+  assert.equal(disqualificationRows.length, 6);
+  assert.ok(disqualificationRows[2].includes('| 1　高圧ガス保安法第38条第１項の規定により許') &&
+    disqualificationRows[2].endsWith('|  |'));
+  assert.ok(disqualificationRows[2].includes('ない者 |  |'));
+  assert.ok(disqualificationRows[3].includes('2　') && disqualificationRows[3].includes('この法律又はこの法律に基づく命令の規定に') &&
+    disqualificationRows[3].includes('から２年を経過しない者 |  |'));
+  assert.ok(disqualificationRows[4].includes('| 3　成年被後見人 | 有 |'));
+  assert.ok(disqualificationRows[5].includes('| 4　法人であって、その業務を行う役員のうちに') &&
+    disqualificationRows[5].endsWith('|  |'));
+  assert.ok(disqualificationRows[5].includes('前三号のいずれかに該当する者があるもの |  |'));
+  assert.match(result.markdown, /連絡先\n\n\| 項目 \| 記入欄 \|[\s\S]*\| 所属 \| 安全課 \|[\s\S]*\| 氏名 \| 山田 \|[\s\S]*\| 電話 \| 03-0000-0000 \|[\s\S]*\| e-mail \| office@example\.jp \|/);
+  assert.match(result.markdown, /Z\n$/);
+});
+
+test('normalizes indented columns in the gas qualification matrix without shifting role values', () => {
   const line = (columns, texts = [], closed = false) => {
-    const geometry = [143, 7 + 4 * columns.length, 160, 0, 1,
+    const geometry = [143, 7 + 4 * columns.length, 204, 0, 1,
       ...columns.flatMap(([left, right]) => [35, 0, closed ? 8 : 0, right - left]), 35, 0, 0, 0];
     const size = 16 + geometry.length;
     const cells = columns.flatMap(([left, right], i) => [28, 48, 12, 0, left, right, 255, 0, 12, 0, 48, 31,
       ...Array.from(texts[i] ?? '', char => char.charCodeAt(0))]);
     return [28, 16, size, 0, 32, 4, 6, 0, 6, 0, ...geometry, 65535, 0, size, 0, 16, 31, ...cells, 14];
   };
+  const roles = [[64, 76], [80, 92], [96, 108], [112, 124], [128, 140], [144, 156], [160, 172]];
+  const header = [[4, 60], ...roles];
+  const headerText = [
+    ['', '保', '保', '保', '保', '保', '最', '保'],
+    ['', '安', '安', '安', '', '安', '高', '安'],
+    ['', '統', '技', '主', '安', '企', '保', '監'],
+    ['', '括', '術', '任', '', '画', '安', '督'],
+    ['', '者', '管', '者', '係', '推', '責', '者'],
+    ['', '', '理', '', '', '進', '任', ''],
+    ['事業所類型', '', '者', '', '員', '員', '者', ''],
+  ];
+  const rows = [
+    ...headerText.map((text, index) => line(header, text, index === headerText.length - 1)),
+    line([[4, 8], [12, 60], ...roles], ['分類', '①移動式設備', '○', '×', '×', '●', '×', '－', '－']),
+    line([[4, 12], [16, 60], ...roles], ['定置', '②処理能力', '●', '×', '◎', '●', '◎', '－', '－']),
+    line([[4, 8], [12, 172]], ['', '全役職に共通する注記'], true),
+  ];
+  const result = convertJtd(fixture(String.fromCharCode(...rows.flat(), 90)));
+  assert.deepEqual(result.warnings, []);
+  assert.match(result.markdown, /\| 事業所類型 \| ←M← \| 保安統括者 \| 保安技術管理者 \| 保安主任者 \| 保安係員 \| 保安企画推進員 \| 最高保安責任者 \| 保安監督者 \|/);
+  assert.match(result.markdown, /\| 分類 \| ①移動式設備 \| ○ \| × \| × \| ● \| × \| － \| － \|/);
+  assert.match(result.markdown, /\| 定置 \| ②処理能力 \| ● \| × \| ◎ \| ● \| ◎ \| － \| － \|/);
+  assert.match(result.markdown, /\|  \| 全役職に共通する注記 \| ←M← \| ←M← \| ←M← \| ←M← \| ←M← \| ←M← \| ←M← \|/);
+  assert.match(result.markdown, /\nZ\n$/);
+});
+
+test('reconstructs both high-pressure-gas organization charts with their shared row structure', () => {
+  const six = [[4, 48], [52, 68], [72, 100], [104, 116], [120, 136], [140, 156]];
+  const sixIndented = [[8, 48], ...six.slice(1)];
+  const makeRows = (general = false, unknownHeading = false) => {
+    const rows = [];
+    const closed = new Set([0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 18, 19, 26]);
+    const add = (columns, text = [], index = rows.length) => rows.push(gasLine(columns, text, closed.has(index)));
+    add([[0, 88]], [general ? '' : '（小規模事業所用）']);
+    add([[0, 88], [92, 156]], ['', '平成八年五月一日届出']);
+    add([[4, 36], [40, 156]], ['事業所名称', '福島工場']);
+    add([[4, 36], [40, 156]], ['事業所所在地', '福島市一丁目']);
+    add([[4, 36], [40, 88], [92, 116], [120, 156]], ['連絡担当部課', '安全課', '連絡担当者名', '山田']);
+    add([[4, 36], [40, 88], [92, 156]], ['電話番号', '024-000-0000', 'e-mail：mail@example.jp']);
+    add([[4, 156]], ['高圧ガス処理能力　事業所総計　50ｍ3／日']);
+    add(six, [unknownHeading ? '未対応見出し甲' : general ? '保安責任者等の区分' : '保安統括者等の区分',
+      '職名', '氏名', '免状の種類', '選任年月日', '講習受講年月']);
+    add(six, [general ? '' : '保安統括者（正）', '所長', '山田', '甲種', '平成八年', '受講済']);
+    add([[4, 48]], [general ? '最高保安責任者' : '']);
+    add(six, [general ? '' : '同上（代理者）', '代理者', '鈴木', '乙種', '平成九年', '受講済']);
+    for (let section = 0; section < 2; section++) {
+      add([[4, 156]], [`製造施設の区分（第${section + 1}施設）`]);
+      add(sixIndented, [`施設${section + 1}`, '職長', '佐藤', '丙種', '令和八年', '受講済']);
+      add([[8, 48]], ['']);
+      add(sixIndented, ['', '副主任', '鈴木', '乙種', '令和七年', '受講済']);
+      add([[8, 48]], [general ? '保安監督者' : '保安係員']);
+      add(sixIndented, ['', '担当', '高橋', '甲種', '令和六年', '受講済']);
+      add([[8, 48]], ['']);
+      add(sixIndented, ['', '担当', '伊藤', '乙種', '令和五年', '受講済']);
+    }
+    return rows;
+  };
+  for (const general of [false, true]) {
+    const rows = makeRows(general);
+    const result = convertJtd(fixture(String.fromCharCode(...rows.flat(), 90)));
+    for (const text of ['福島工場', '福島市一丁目', '安全課', '山田', 'mail@example.jp', '50ｍ3／日',
+      '所長', '甲種', '鈴木', general ? '保安監督者' : '保安係員', '伊藤']) {
+      assert.ok(result.markdown.includes(text), `missing ${text}`);
+    }
+    assert.match(result.markdown, /Z\n$/);
+    assert.deepEqual(result.warnings, []);
+  }
+  const fallback = convertJtd(fixture(String.fromCharCode(...makeRows(false, true).flat(), 90)));
+  assert.match(fallback.markdown, /未対応見出し甲/);
+  assert.match(fallback.markdown, /mail@example\.jp/);
+  assert.match(fallback.markdown, /Z\n$/);
+});
+
+
+test('reconstructs large and continuation organization charts and keeps the final data row', () => {
+  const six = [[4, 48], [52, 68], [72, 100], [104, 116], [120, 136], [140, 156]];
+  const detail = [[4, 8], [12, 16], [20, 48], [52, 68], [72, 100], [104, 116], [120, 136], [140, 156]];
+  const detailLabel = detail.slice(0, 3);
+  const tailLine = values => {
+    const spans = detail;
+    const geometry = [143, 39, 160, 0, 1,
+      ...spans.flatMap(([left, right]) => [35, 0, 0, right - left]), 35, 0, 0, 0];
+    const header = [28, 16, 51, 0, ...geometry, 65535, 0, 51, 0, 16, 31];
+    const styles = [
+      [28, 0, 12, 0, 71, 0, 5, 528, 12, 0, 0, 31],
+      [28, 1, 7, 0, 0, 1, 29, 6, 30, 5, 0, 1, 31],
+      [28, 1, 7, 0, 1, 257, 29, 65289, 30, 5, 0, 1, 31],
+    ];
+    const cells = spans.flatMap(([left, right], index) => [
+      ...(index === 2 ? styles.flat() : []),
+      28, 48, 12, 0, left, right, 255, 0, 12, 0, 48, 31,
+      ...Array.from(values[index] ?? '', char => char.charCodeAt(0)),
+    ]);
+    return [...header, ...cells, 14];
+  };
+  const largeDetailRows = () => [
+    gasLine(detail, ['', '', '保安主任者', '職長', '佐藤', '甲種', '令和八年', '受講済']),
+    gasLine([[4, 8], [12, 16]], ['製', '⌒']),
+    gasLine(detail, ['', '', '', '副主任', '鈴木', '乙種', '令和七年', '受講済']),
+    gasLine(detailLabel, ['造', '', '']),
+    gasLine(detail, ['', '', '', '担当', '高橋', '丙種', '令和六年', '受講済']),
+    gasLine(detailLabel, ['施', '', '']),
+    gasLine(detail, ['', '', '', '担当', '伊藤', '乙種', '令和五年', '受講済']),
+    gasLine(detail, ['設', '', '保安係員', '担当', '田中', '甲種', '令和四年', '受講済']),
+    gasLine(detail, ['', '', '', '担当', '小林', '甲種', '令和三年', '受講済']),
+    gasLine(detailLabel, ['の', '', '']),
+    gasLine(detail, ['', '', '', '担当', '渡辺', '丙種', '令和二年', '受講済']),
+    gasLine(detailLabel, ['区', '', '']),
+    gasLine(detail, ['', '', '', '担当', '加藤', '甲種', '平成九年', '受講済']),
+    gasLine(detailLabel, ['分', '', '']),
+  ];
+  const continuationRows = () => [
+    gasLine(detail, ['', '', '保安主任者', '職長', '佐藤', '甲種', '令和八年', '受講済']),
+    gasLine([[4, 8], [12, 16]], ['', '⌒']),
+    gasLine(detail, ['', '', '', '副主任', '鈴木', '乙種', '令和七年', '受講済']),
+    gasLine(detailLabel, ['製', '', '']),
+    gasLine(detail, ['造', '', '', '担当', '高橋', '丙種', '令和六年', '受講済']),
+    gasLine(detailLabel, ['施', '', '']),
+    gasLine(detail, ['設', '', '保安係員', '担当', '伊藤', '乙種', '令和五年', '受講済']),
+    gasLine(detailLabel, ['の', '', '']),
+    gasLine(detail, ['区', '', '', '担当', '田中', '甲種', '令和四年', '受講済']),
+    gasLine(detailLabel, ['分', '', '']),
+    gasLine(detail, ['', '', '', '担当', '渡辺', '丙種', '令和三年', '受講済']),
+    gasLine([[4, 8], [12, 16]], ['', '']),
+  ];
+  const tail = ['','','','末尾職名','末尾氏名','甲種','令和二年','受講済'];
+  const top = [
+    gasLine([[0, 88]], ['（大規模事業所用）'], true),
+    gasLine([[0, 88], [92, 156]], ['', '平成八年五月一日届出'], true),
+    gasLine([[4, 36], [40, 156]], ['事業所名称', '福島工場'], true),
+    gasLine([[4, 36], [40, 156]], ['事業所所在地', '福島市一丁目'], true),
+    gasLine([[4, 36], [40, 88], [92, 116], [120, 156]], ['連絡担当部課', '安全課', '連絡担当者名', '山田'], true),
+    gasLine([[4, 36], [40, 88], [92, 156]], ['電話番号', '024-000-0000', 'e-mail：mail@example.jp'], true),
+    gasLine([[4, 156]], ['高圧ガス処理能力 50ｍ3／日'], true),
+    gasLine(six, ['保安統括者等の区分', '職名', '氏名', '免状の種類', '選任年月日', '講習受講年月'], true),
+    gasLine(six, ['保安統括者（正）', '所長', '山田', '甲種', '平成八年', '受講済']),
+    gasLine([[4, 48]], ['']),
+    gasLine(six, ['同上（代理者）', '代理者', '鈴木', '乙種', '平成九年', '受講済'], true),
+    gasLine(six, ['保安企画推進員', '担当', '高橋', '甲種', '平成十年', '受講済'], true),
+    gasLine(six, ['保安技術管理者', '担当', '伊藤', '乙種', '平成十一年', '受講済'], true),
+  ];
+  const largeInput = fixture(String.fromCharCode(...[...top, ...largeDetailRows()].flat(), ...tailLine(tail), 90));
+  const large = convertJtd(largeInput);
+  for (const text of ['福島工場', 'mail@example.jp', '保安主任者', '保安係員', '末尾職名', '末尾氏名']) {
+    assert.ok(large.markdown.includes(text), `missing ${text}`);
+  }
+  assert.match(large.markdown, /Z\n$/);
+  assert.deepEqual(large.warnings, []);
+
+  for (const withHeader of [true, false]) {
+    const bodyRows = continuationRows();
+    const lines = withHeader
+      ? [gasLine(six, ['保安統括者等の区分', '職名', '氏名', '免状の種類', '選任年月日', '講習受講年月'], true), ...bodyRows]
+      : bodyRows;
+    const continued = convertJtd(fixture(String.fromCharCode(...lines.flat(), ...tailLine(tail), 90)));
+    for (const text of ['保安主任者', '保安係員', '末尾職名', '末尾氏名']) {
+      assert.ok(continued.markdown.includes(text), `missing ${text}`);
+    }
+    assert.match(continued.markdown, /Z\n$/);
+    assert.deepEqual(continued.warnings, []);
+  }
+});
+
+
+function checkEnteredFields(rows, number) {
+  const filled = [...rows];
+  const pair = [[4, 48], [52, 156]];
+  const columns = number < 8 ? [[4, 68], [72, 88]] : [[4, 64], [68, 76], [80, 88]];
+  const header = [...columns, [92, 116], [120, 156]];
+  const index = number < 8 ? 0 : 1;
+  filled[index] = gasLine(header, number < 8 ? ['', '※', '×整理番号', '番号甲'] : ['', '一般', '', '×整理番号', '番号甲']);
+  const convert = lines => convertJtd(fixture(String.fromCharCode(...lines.flat(), 90))).markdown;
+  const expected = ['×整理番号 | 番号甲'];
+  if (number === 9) {
+    const role = [[4, 8], [12, 48], [52, 100], [104, 156]];
+    for (const [i, label, left, right] of [[21, '選', '甲種', '乙種'], [24, '解', '丙種', '丁種']]) {
+      filled[i] = gasLine(role, [label, '製造保安責任者免状の種類', left, right]);
+      filled[i + 2] = gasLine(role, ['任', '保安統括者の氏名', '山田', '鈴木'], true);
+      expected.push((i === 21 ? '選任' : '解任') + ' | 製造保安責任者免状の種類 | ' + left + ' | ' + right +
+        ' |\n| ↑M↑ | 保安統括者の氏名 | 山田 | 鈴木');
+    }
+    filled[28] = gasLine(pair, ['', '異動']);
+    filled[29] = gasLine(pair, ['解任の理由', '転勤']);
+    filled[30] = gasLine(pair, ['', '引継済'], true);
+    expected.push('解任の理由 | 異動<br>転勤<br>引継済');
+  } else {
+    filled[filled.length - 4] = gasLine([[4, 32], [36, 48], [52, 104], [108, 116], [120, 156]],
+      ['', '所属', '技術|部', '氏名', '山田']);
+    expected.push('所属 | 技術\\|部', '氏名 | 山田');
+  }
+  filled[10] = gasLine(pair, ['', '追記甲'], number !== 7);
+  if (number === 7) {
+    filled[17] = gasLine(pair, ['許可年月日及び', '令和八年'], false);
+    filled[18] = gasLine(pair, ['許可番号', '第七号'], true);
+    expected.push('許可年月日及び<br>許可番号 | 令和八年<br>第七号');
+  }
+  if (number === 8) {
+    filled[2] = gasLine(header, ['', '', '○制定', '', '']);
+    expected.push('○制定');
+  }
+  const markdown = convert(filled);
+  assert.ok(markdown.includes('追記甲'));
+  for (const value of expected) assert.ok(markdown.includes(value), value);
+  assert.equal(markdown.split('山田').length - 1, number === 9 ? 2 : 1);
+  assert.ok(markdown.endsWith('Z\n'));
+  const broken = [...filled];
+  broken[11] = gasLine([[4, 48], [53, 156]], ['', '列ずれ']);
+  for (const input of [broken, filled.slice(0, -1)]) {
+    const fallback = convert(input);
+    for (const value of ['番号甲', '山田', 'Z']) assert.ok(fallback.includes(value), value);
+    assert.ok(!fallback.includes('| 項目 | 記入欄 |'));
+  }
+}
+
+test('keeps inspection choices, certificate lines and contacts in a grid with a ruled margin', () => {
+  const edge = [158, 160];
+  const line = (columns, texts = []) => gasLine([...columns, edge], texts);
+  const rule = (text = '') => gasLine([edge], [text], true);
+  const header = [[4, 66], [70, 86], [90, 114], [118, 154]];
+  const short = header.slice(0, 2);
+  const pair = [[4, 46], [50, 154]];
+  const rows = [rule(), line(header, ['※', '※', '×整理番号', '受付甲']),
+    line(short, ['高圧ガス保安協会', '一般']), line(header, ['', '', '×審査結果', '審査乙']),
+    line(short, ['指定保安検査機関', '液石']), line(header, ['', '', '×受理年月日', '受理丙']),
+    line(short, ['保安検査受検届書', '特定']), line(header, ['', '', '×許可番号', '許可丁']), rule()];
+  const band = (...entries) => rows.push(...entries.map(entry => line(pair, entry)), rule());
+  band(['名称', '工場'], [], ['(事業所の名称を含む｡)']);
+  band(['', '〒'], ['事務所（本社）所在地', '本社住所'], [], ['', 'TEL FAX']);
+  band(['', '〒'], ['事業所所在地', '工場住所'], [], ['', 'TEL FAX']);
+  band([], ['検査を受けた特定施設', '施設甲'], []);
+  band(['', '※ 交付日'], ['', '追記'], ['保安検査証の検査番号', '高圧ガス保安協会'],
+    ['', '指定本検査機関名（東|西）'], ['', '第七号']);
+  band([], ['検査を受けた年月日', '検査日'], []);
+  rows.push(line([[4, 30], [34, 46], [50, 102], [106, 114], [118, 154]], ['', '所属', '検査部', '氏名', '鈴木']),
+    line([[4, 30]], ['連絡先']), line([[4, 30], [34, 46], [50, 154]], ['', '電話', '123']),
+    line([[4, 30], [34, 46], [50, 154]], ['', 'e-mail', 'sample@example.org']), rule());
+  const convert = lines => convertJtd(fixture(String.fromCharCode(...lines.flat(), 90)));
+  const { markdown, warnings } = convert(rows);
+  assert.deepEqual(warnings, []);
+  assert.ok(markdown.includes('| ※<br>高圧ガス保安協会<br>指定保安検査機関<br>保安検査受検届書 | ※ | ×整理番号 | 受付甲 |'));
+  assert.ok(markdown.includes('| 保安検査証の検査番号 | ※ 交付日<br>追記<br>高圧ガス保安協会<br>指定本検査機関名（東\\|西）<br>第七号 |'));
+  assert.ok(markdown.includes('| 所属 | 検査部 |\n| 氏名 | 鈴木 |'));
+  assert.equal(markdown.split('第七号').length - 1, 1);
+  assert.ok(markdown.endsWith('Z\n'));
+  for (const ending of [[], rule('余白追記')]) {
+    const fallback = convert([...rows.slice(0, -1), ending]).markdown;
+    assert.doesNotMatch(fallback, /項目 \| 記入欄/);
+    for (const value of ['受付甲', '第七号', '鈴木', 'Z', ...(ending.length ? ['余白追記'] : [])]) {
+      assert.ok(fallback.includes(value), value);
+    }
+  }
+});
+
+test('reconstructs the high-pressure-gas chief supervisor appointment notice', () => {
   const five = [[4, 64], [68, 76], [80, 88], [92, 116], [120, 156]];
   const headerThree = [[4, 64], [68, 76], [80, 88]];
   const two = [[4, 48], [52, 156]];
   const role = [[4, 8], [12, 48], [52, 100], [104, 156]];
-  const rows = [line(five, ['', '※', '※', '', '']), line(five, ['', '一般', '', '×整理番号', '']),
-    line(five, ['', '', '選任', '', '']), line(headerThree, ['高圧ガス保安統括者届書', '液石', '']),
-    line(five), line(five, ['', '特定', '解任', '×受理年月日', '年　　月　　日']),
-    line(five, [], true)];
+  const rows = [gasLine(five, ['', '※', '※', '', '']), gasLine(five, ['', '一般', '', '×整理番号', '']),
+    gasLine(five, ['', '', '選任', '', '']), gasLine(headerThree, ['高圧ガス保安統括者届書', '液石', '']),
+    gasLine(five), gasLine(five, ['', '特定', '解任', '×受理年月日', '年　　月　　日']),
+    gasLine(five, [], true)];
   const labels = new Map([[8, '名称'], [9, '(事業所の名称を含む｡)'], [12, '事務所（本社）所在地'],
     [16, '事業所所在地'], [19, '保安統括者の区分'], [20, '製造施設の区分']]);
   const values = new Map([[11, '〒'], [14, 'TEL　　　　　　　　　　FAX'], [15, '〒'], [18, 'TEL　　　　　　　　　　FAX']]);
-  for (let i = 7; i < 19; i++) rows.push(line(two, [labels.get(i) ?? '', values.get(i) ?? ''], [10, 14, 18].includes(i)));
-  rows.push(line(two, ['保安統括者の区分', ''], true), line(two, ['製造施設の区分', ''], true));
-  rows.push(line(role, ['選', '製造保安責任者免状の種類', '', '']));
-  rows.push(line([[4, 8]], ['']));
-  rows.push(line(role, ['任', '保安統括者の氏名', '', ''], true));
-  rows.push(line(role, ['解', '製造保安責任者免状の種類', '', '']));
-  rows.push(line([[4, 8]], ['']));
-  rows.push(line(role, ['任', '保安統括者の氏名', '', ''], true));
-  rows.push(line(two, ['選任・解任年月日', '平成　　　年　　　月　　　日'], true));
-  rows.push(line(two, ['', '']));
-  rows.push(line(two, ['解任の理由', '']));
-  rows.push(line(two, ['', ''], true));
+  for (let i = 7; i < 21; i++) rows.push(gasLine(two, [labels.get(i) ?? '', values.get(i) ?? ''], [10, 14, 18, 19, 20].includes(i)));
+  rows.push(gasLine(role, ['選', '製造保安責任者免状の種類', '', '']));
+  rows.push(gasLine([[4, 8]], ['']));
+  rows.push(gasLine(role, ['任', '保安統括者の氏名', '', ''], true));
+  rows.push(gasLine(role, ['解', '製造保安責任者免状の種類', '', '']));
+  rows.push(gasLine([[4, 8]], ['']));
+  rows.push(gasLine(role, ['任', '保安統括者の氏名', '', ''], true));
+  rows.push(gasLine(two, ['選任・解任年月日', '平成　　　年　　　月　　　日'], true));
+  rows.push(gasLine(two, ['', '']));
+  rows.push(gasLine(two, ['解任の理由', '']));
+  rows.push(gasLine(two, ['', ''], true));
   const result = convertJtd(fixture(String.fromCharCode(...rows.flat(), 90)));
   assert.match(result.markdown, /\| 高圧ガス保安統括者届書 \| ※ \| ※ \|/);
   assert.match(result.markdown, /\| 選任 \| 製造保安責任者免状の種類 \|/);
@@ -1600,31 +1979,24 @@ test('reconstructs the high-pressure-gas chief supervisor appointment notice', (
   assert.match(result.markdown, /\| 選任・解任年月日 \| 平成/);
   assert.match(result.markdown, /\| 解任の理由 \|  \|/);
   assert.deepEqual(result.warnings, []);
+  checkEnteredFields(rows, 9);
 });
 
 test('reconstructs the high-pressure-gas prevention rules notice with its change choices', () => {
-  const line = (columns, texts = [], closed = false) => {
-    const geometry = [143, 7 + 4 * columns.length, 160, 0, 1,
-      ...columns.flatMap(([left, right]) => [35, 0, closed ? 8 : 0, right - left]), 35, 0, 0, 0];
-    const size = 16 + geometry.length;
-    const cells = columns.flatMap(([left, right], i) => [28, 48, 12, 0, left, right, 255, 0, 12, 0, 48, 31,
-      ...Array.from(texts[i] ?? '', char => char.charCodeAt(0))]);
-    return [28, 16, size, 0, 32, 4, 6, 0, 6, 0, ...geometry, 65535, 0, size, 0, 16, 31, ...cells, 14];
-  };
   const five = [[4, 64], [68, 76], [80, 88], [92, 116], [120, 156]];
   const headerThree = [[4, 64], [68, 76], [80, 88]];
   const two = [[4, 48], [52, 156]];
-  const rows = [line(five, ['', '※', '※', '', '']), line(five, ['', '一般', '', '×整理番号', '']),
-    line(five, ['', '', '制定', '', '']), line(headerThree, ['危害予防規程届書', '液石', '']),
-    line(five, ['', '', '変更', '', '']), line(five, ['', '特定', '', '×受理年月日', '年　　月　　日']),
-    line(five, ['', '', '', '', ''], true)];
+  const rows = [gasLine(five, ['', '※', '※', '', '']), gasLine(five, ['', '一般', '', '×整理番号', '']),
+    gasLine(five, ['', '', '制定', '', '']), gasLine(headerThree, ['危害予防規程届書', '液石', '']),
+    gasLine(five, ['', '', '変更', '', '']), gasLine(five, ['', '特定', '', '×受理年月日', '年　　月　　日']),
+    gasLine(five, ['', '', '', '', ''], true)];
   const labels = new Map([[8, '名称'], [9, '(事業所の名称を含む｡)'], [13, '事務所（本社）所在地'], [17, '事業所所在地']]);
   const values = new Map([[11, '〒'], [14, 'TEL　　　　　　　　　　FAX'], [15, '〒'], [18, 'TEL　　　　　　　　　　FAX']]);
-  for (let i = 7; i < 19; i++) rows.push(line(two, [labels.get(i) ?? '', values.get(i) ?? ''], [10, 14, 18].includes(i)));
-  rows.push(line([[4, 32], [36, 48], [52, 104], [108, 116], [120, 156]], ['', '所属', '', '氏名', '']));
-  rows.push(line([[4, 32]], ['連絡先']));
-  rows.push(line([[4, 32], [36, 48], [52, 156]], ['', '電話', '－（　　　）－　　　　　　内線（　　　　）']));
-  rows.push(line([[4, 32], [36, 48], [52, 156]], ['', 'e-mail', ''], true));
+  for (let i = 7; i < 19; i++) rows.push(gasLine(two, [labels.get(i) ?? '', values.get(i) ?? ''], [10, 14, 18].includes(i)));
+  rows.push(gasLine([[4, 32], [36, 48], [52, 104], [108, 116], [120, 156]], ['', '所属', '', '氏名', '']));
+  rows.push(gasLine([[4, 32]], ['連絡先']));
+  rows.push(gasLine([[4, 32], [36, 48], [52, 156]], ['', '電話', '－（　　　）－　　　　　　内線（　　　　）']));
+  rows.push(gasLine([[4, 32], [36, 48], [52, 156]], ['', 'e-mail', ''], true));
   const result = convertJtd(fixture(String.fromCharCode(...rows.flat(), 90)));
   assert.match(result.markdown, /\| 危害予防規程届書 \| ※ \| ※ \|/);
   assert.match(result.markdown, /\| ↑M↑ \| 一般 \|  \| ×整理番号 \|/);
@@ -1632,74 +2004,57 @@ test('reconstructs the high-pressure-gas prevention rules notice with its change
   assert.match(result.markdown, /\| ↑M↑ \|  \| 変更 \|/);
   assert.match(result.markdown, /\| 事務所（本社）所在地 \| 〒<br>TEL/);
   assert.deepEqual(result.warnings, []);
+  checkEnteredFields(rows, 8);
 });
 
 test('reconstructs the high-pressure-gas completion inspection form with its date fields', () => {
-  const line = (columns, texts = [], closed = false) => {
-    const geometry = [143, 7 + 4 * columns.length, 160, 0, 1,
-      ...columns.flatMap(([left, right]) => [35, 0, closed ? 8 : 0, right - left]), 35, 0, 0, 0];
-    const size = 16 + geometry.length;
-    const cells = columns.flatMap(([left, right], i) => [28, 48, 12, 0, left, right, 255, 0, 12, 0, 48, 31,
-      ...Array.from(texts[i] ?? '', char => char.charCodeAt(0))]);
-    return [28, 16, size, 0, 32, 4, 6, 0, 6, 0, ...geometry, 65535, 0, size, 0, 16, 31, ...cells, 14];
-  };
   const four = [[4, 68], [72, 88], [92, 116], [120, 156]];
   const twoHeader = [[4, 68], [72, 88]];
   const two = [[4, 48], [52, 156]];
-  const rows = [line(four, ['', '※', '×整理番号', '']), line(twoHeader, ['', '一般']),
-    line(four, ['', '', '×審査結果', '']), line(twoHeader, ['製造施設完成検査申請書', '液石']),
-    line(four, ['', '', '×受理年月日', '年　　月　　日']), line(twoHeader, ['', '特定']),
-    line(four, ['', '', '×許可番号', ''], true)];
+  const rows = [gasLine(four, ['', '※', '×整理番号', '']), gasLine(twoHeader, ['', '一般']),
+    gasLine(four, ['', '', '×審査結果', '']), gasLine(twoHeader, ['製造施設完成検査申請書', '液石']),
+    gasLine(four, ['', '', '×受理年月日', '年　　月　　日']), gasLine(twoHeader, ['', '特定']),
+    gasLine(four, ['', '', '×許可番号', ''], true)];
   const labels = new Map([[7, '名称'], [8, '(事業所の名称を含む｡)'], [11, '事務所(本社)所在地'],
     [15, '事業所所在地'], [17, '許可年月日及び'], [18, '許可番号'], [20, '完成年月日']]);
   const values = new Map([[9, '〒'], [12, 'TEL　　　　　　　　　　FAX'], [13, '〒'], [16, 'TEL　　　　　　　　　　FAX'],
     [17, '平成　　　年　　　月　　　日'], [18, '福島県指令消第　　　　　号'], [20, '平成　　　年　　　月　　　日']]);
-  for (let i = 7; i < 22; i++) rows.push(line(two, [labels.get(i) ?? '', values.get(i) ?? ''], [8, 12, 16, 18, 21].includes(i)));
-  rows.push(line([[4, 32], [36, 48], [52, 104], [108, 116], [120, 156]], ['', '所属', '', '氏名', '']));
-  rows.push(line([[4, 32]], ['連絡先']));
-  rows.push(line([[4, 32], [36, 48], [52, 156]], ['', '電話', '－（　　　）－　　　　　　内線（　　　　）']));
-  rows.push(line([[4, 32], [36, 48], [52, 156]], ['', 'e-mail', ''], true));
+  for (let i = 7; i < 22; i++) rows.push(gasLine(two, [labels.get(i) ?? '', values.get(i) ?? ''], [8, 12, 16, 18, 21].includes(i)));
+  rows.push(gasLine([[4, 32], [36, 48], [52, 104], [108, 116], [120, 156]], ['', '所属', '', '氏名', '']));
+  rows.push(gasLine([[4, 32]], ['連絡先']));
+  rows.push(gasLine([[4, 32], [36, 48], [52, 156]], ['', '電話', '－（　　　）－　　　　　　内線（　　　　）']));
+  rows.push(gasLine([[4, 32], [36, 48], [52, 156]], ['', 'e-mail', ''], true));
   const result = convertJtd(fixture(String.fromCharCode(...rows.flat(), 90)));
   assert.match(result.markdown, /\| 製造施設完成検査申請書 \| ※ \| ×整理番号 \|/);
   assert.match(result.markdown, /\| 許可年月日及び<br>許可番号 \| 平成.*福島県指令消第/);
   assert.match(result.markdown, /\| 完成年月日 \| 平成/);
   assert.deepEqual(result.warnings, []);
+  checkEnteredFields(rows, 7);
 });
 
 test('reconstructs the high-pressure-gas change permit form as separated field grids', () => {
-  const line = (columns, texts = [], closed = false) => {
-    const geometry = [143, 7 + 4 * columns.length, 160, 0, 1,
-      ...columns.flatMap(([left, right]) => [35, 0, closed ? 8 : 0, right - left]), 35, 0, 0, 0];
-    const size = 16 + geometry.length;
-    const cells = columns.flatMap(([left, right], i) => [
-      28, 48, 12, 0, left, right, 255, 0, 12, 0, 48, 31,
-      ...Array.from(texts[i] ?? '', char => char.charCodeAt(0)),
-    ]);
-    return [28, 16, size, 0, 32, 4, 6, 0, 6, 0, ...geometry,
-      65535, 0, size, 0, 16, 31, ...cells, 14];
-  };
   const four = [[4, 68], [72, 88], [92, 116], [120, 156]];
   const twoHeader = [[4, 68], [72, 88]];
   const two = [[4, 48], [52, 156]];
   const rows = [
-    line(four, ['', '※', '×整理番号', '']),
-    line(twoHeader, ['', '一般']),
-    line(four, ['高圧ガス製造施設等', '', '×審査結果', '']),
-    line(twoHeader, ['', '液石']),
-    line(four, ['変更許可申請書', '', '×受理年月日', '年　　月　　日']),
-    line(twoHeader, ['', '特定']),
-    line(four, ['', '', '×許可番号', ''], true),
+    gasLine(four, ['', '※', '×整理番号', '']),
+    gasLine(twoHeader, ['', '一般']),
+    gasLine(four, ['高圧ガス製造施設等', '', '×審査結果', '']),
+    gasLine(twoHeader, ['', '液石']),
+    gasLine(four, ['変更許可申請書', '', '×受理年月日', '年　　月　　日']),
+    gasLine(twoHeader, ['', '特定']),
+    gasLine(four, ['', '', '×許可番号', ''], true),
   ];
   const fieldLabels = new Map([[8, '名称'], [9, '(事業所の名称を含む｡)'], [13, '事務所（本社）所在地'],
     [17, '事業所所在地'], [22, '変更の種類']]);
   for (let i = 7; i < 26; i++) {
     const text = fieldLabels.get(i) ?? (i === 11 || i === 15 ? '〒' : i === 14 || i === 18 ? 'TEL　　　　　　　　　　FAX' : '');
-    rows.push(line(two, [fieldLabels.has(i) ? text : '', fieldLabels.has(i) ? '' : text], [10, 14, 18, 25].includes(i)));
+    rows.push(gasLine(two, [fieldLabels.has(i) ? text : '', fieldLabels.has(i) ? '' : text], [10, 14, 18, 25].includes(i)));
   }
-  rows.push(line([[4, 32], [36, 48], [52, 104], [108, 116], [120, 156]], ['', '所属', '', '氏名', '']));
-  rows.push(line([[4, 32]], ['連絡先']));
-  rows.push(line([[4, 32], [36, 48], [52, 156]], ['', '電話', '－（　　　）－　　　　　　内線（　　　　）']));
-  rows.push(line([[4, 32], [36, 48], [52, 156]], ['', 'e-mail', ''], true));
+  rows.push(gasLine([[4, 32], [36, 48], [52, 104], [108, 116], [120, 156]], ['', '所属', '', '氏名', '']));
+  rows.push(gasLine([[4, 32]], ['連絡先']));
+  rows.push(gasLine([[4, 32], [36, 48], [52, 156]], ['', '電話', '－（　　　）－　　　　　　内線（　　　　）']));
+  rows.push(gasLine([[4, 32], [36, 48], [52, 156]], ['', 'e-mail', ''], true));
   const source = rows.flat();
   const result = convertJtd(fixture(String.fromCharCode(...source, 90)));
   assert.match(result.markdown, /\| 高圧ガス製造施設等<br>変更許可申請書 \| ※ \| ×整理番号 \|/);
@@ -1708,8 +2063,9 @@ test('reconstructs the high-pressure-gas change permit form as separated field g
   assert.match(result.markdown, /\| 電話 \| －（　　　）－.*内線/);
   assert.match(result.markdown, /Z\n$/);
   assert.deepEqual(result.warnings, []);
+  checkEnteredFields(rows, 5);
   assert.doesNotMatch(convertJtd(fixture(String.fromCharCode(...rows.slice(0, 6).flat(),
-    ...line(four, ['別の申請書', '', '×受理年月日', '年　　月　　日'], true), ...rows.slice(7).flat(), 90))).markdown,
+    ...gasLine(four, ['別の申請書', '', '×受理年月日', '年　　月　　日'], true), ...rows.slice(7).flat(), 90))).markdown,
     /\| 項目 \| 記入欄 \|/);
 });
 
@@ -1773,4 +2129,238 @@ test('reconstructs container inspection office registration forms with touching 
     }
   }
   assert.equal(readRuledTable(makeForm('別の申請書'), 0), undefined);
+});
+
+test('reconstructs the container inspection required documents with their remarks column', () => {
+  const line = (columns, texts = [], closed = false) => {
+    const geometry = [143, 7 + 4 * columns.length, 176, 0, 1,
+      ...columns.flatMap(([left, right]) => [35, 0, closed ? 8 : 0, right - left]), 35, 0, 0, 0];
+    const size = 16 + geometry.length;
+    const cells = columns.flatMap(([left, right], index) => [28, 48, 12, 0, left, right, 255, 0, 12, 0, 48, 31,
+      ...Array.from(texts[index] ?? '', char => char.charCodeAt(0))]);
+    return [28, 16, size, 0, 32, 4, 6, 0, 6, 0, ...geometry, 65535, 0, size, 0, 16, 31, ...cells, 14];
+  };
+  const margin = [[0, 8]];
+  const header = [[0, 8], [12, 16], [20, 92], [96, 172]];
+  const continuation = [[0, 8], [16, 22], [26, 92], [96, 172]];
+  const rows = [
+    line(margin, [], true),
+    line(header, ['', '№', '必要となる書類', '備考']),
+    line(margin, [], true),
+    line(continuation, ['', '', '', '1 超低温容器以外の容器再検査設備']),
+    line(continuation, ['', '', '', '圧力計、膨張計、はかり、水槽、錆落']),
+    line(continuation, ['', '', '', 'し設備、洗浄設備、乾燥設備、内部照']),
+    line(continuation, ['', '(4)', '容器再検査設備の仕様書、構造図等', '明検査設備、その他の設備（バルブ脱着']),
+    line(continuation, ['', '', '', '器、底部測定器、塗装設備等）等']),
+    line(continuation),
+    line(continuation, ['', '', '', '2 超低温容器の容器再検査設備']),
+    line(continuation, ['', '', '', '気密試験設備（圧力計）、断熱性能']),
+    line(continuation, ['', '', '', '試験設備（重さ計、流量計）、その他の']),
+    line(continuation, ['', '', '', '設備（塗装設備等）']),
+    line(margin),
+    line(continuation, ['', '(5)', '残ガス回収のための設備の仕様書、', '可燃性ガス及び毒性ガスの容器再検査を']),
+    line(continuation, ['', '', '構造図等', '行う容器検査所の場合']),
+    line(margin),
+    line(continuation, ['', '(6)', '容器再検査合否判定基準', '']),
+    line(margin),
+    line(continuation, ['', '(7)', '附属品再検査工程', '附属品再検査を行う容器検査所の場合']),
+    line(continuation, ['', '', '', '以下(8)、(9)項において同じ']),
+    line(margin),
+    line(continuation, ['', '(8)', '附属品再検査設備の仕様書、構造図等', '気密試験、性能検査のための設備']),
+    line(margin),
+    line(continuation, ['', '(9)', '附属品再検査合否判定基準', '']),
+    line(margin),
+    line(continuation, ['', '(10)', '容器検査所登録マーク（刻印）', '使用するマーク（刻印）の拓本等']),
+    line(margin, [], true),
+    line(header, ['', '', '', '登録更新の申請にあっては、現容器検査所']),
+    line(header, ['', '４', '容器検査所登録票', '登録票（「法的には、交付を受けた日から']),
+    line(header, ['', '', '', '５年を経過したとき」となっていますが、']),
+    line(header, ['', '', '', '申請時に添付してください）']),
+    line(margin, [], true),
+  ];
+  const source = rows.flat();
+  const result = convertJtd(fixture(String.fromCharCode(...source, 90)));
+  assert.deepEqual(result.warnings, []);
+  const table = result.markdown.split('\n').filter(line => line.startsWith('|'));
+  assert.equal(table.length, 10);
+  assert.equal(table[0], '| No. | 必要となる書類 | 備考 |');
+  assert.ok(table[2].includes('(4)') && table[2].includes('容器再検査設備の仕様書、構造図等'));
+  assert.ok(table[2].includes('超低温容器以外の容器再検査設備') && table[2].includes('超低温容器の容器再検査設備'));
+  assert.ok(table[3].includes('(5)') && table[3].includes('残ガス回収のための設備の仕様書、<br>構造図等'));
+  assert.ok(table[4].includes('(6)') && table[4].includes('容器再検査合否判定基準'));
+  assert.ok(table[5].includes('(7)') && table[5].includes('以下(8)、(9)項において同じ'));
+  assert.ok(table[6].includes('(8)') && table[6].includes('附属品再検査設備の仕様書、構造図等'));
+  assert.ok(table[7].includes('(9)') && table[7].includes('附属品再検査合否判定基準'));
+  assert.ok(table[8].includes('(10)') && table[8].includes('使用するマーク（刻印）の拓本等'));
+  assert.ok(table[9].includes('| ４ | 容器検査所登録票 |') && table[9].includes('申請時に添付してください）'));
+  assert.doesNotMatch(result.markdown, /←M←/);
+  assert.ok(result.markdown.endsWith('Z\n'));
+  const mismatched = [...rows];
+  mismatched[1] = line(header, ['', '№', '別の一覧', '備考']);
+  assert.equal(readRuledTable(mismatched.flat(), 0), undefined);
+});
+
+test('reconstructs the tower and vessel equipment list header with its grouped units', () => {
+  const line = (columns, texts = [], closed = false) => {
+    const geometry = [143, 7 + 4 * columns.length, 344, 0, 1,
+      ...columns.flatMap(([left, right]) => [35, 0, closed ? 8 : 0, right - left]), 35, 0, 0, 0];
+    const size = 16 + geometry.length;
+    const cells = columns.flatMap(([left, right], index) => [28, 48, 12, 0, left, right, 255, 0, 12, 0, 48, 31,
+      ...Array.from(texts[index] ?? '', char => char.charCodeAt(0))]);
+    return [28, 16, size, 0, 32, 4, 6, 0, 6, 0, ...geometry, 65535, 0, size, 0, 16, 31, ...cells, 14];
+  };
+  const margin = [[0, 8]];
+  const body = [[0, 8], [12, 28], [32, 44], [48, 64], [68, 80], [84, 96], [100, 112],
+    [116, 128], [132, 144], [148, 160], [164, 176], [180, 192], [196, 208], [212, 224],
+    [228, 240], [244, 256], [260, 272], [276, 288], [292, 304], [308, 336]];
+  const grouped = [[0, 8], [12, 28], [32, 44], [48, 64], [68, 80], [84, 112], [116, 144],
+    [148, 176], [180, 192], [196, 224], [228, 256], [260, 304], [308, 336]];
+  const baseLabels = [[0, 8], [12, 28], [32, 44], [48, 64], [68, 80], [180, 192], [308, 336]];
+  const gasGroup = [[0, 8], [12, 28], [32, 44], [48, 64], [68, 80], [84, 96], [100, 112],
+    [116, 128], [132, 144], [148, 160], [164, 176], [180, 192], [196, 208], [212, 224],
+    [228, 240], [244, 256], [260, 288], [292, 304], [308, 336]];
+  const gasLabel = [[0, 8], [12, 28], [32, 44], [48, 64], [68, 80], [84, 96], [100, 112],
+    [116, 128], [132, 144], [148, 160], [164, 176], [180, 192], [196, 208], [212, 224],
+    [228, 240], [244, 256], [292, 304], [308, 336]];
+  const leafHeader = [
+    '機器名称', '型式', '主要寸法（㎜）', '内容積（ｍ3）', '材質・胴', '材質・鏡',
+    '使用肉厚・胴', '使用肉厚・鏡', '必要肉厚・胴', '必要肉厚・鏡', '内容物', '圧力・設計',
+    '圧力・常用', '温度・設計', '温度・常用',
+    '高圧ガス・ガス設備及び検査の区分：高圧ガス設備・特定',
+    '高圧ガス・ガス設備及び検査の区分：高圧ガス設備・認定',
+    '高圧ガス・ガス設備及び検査の区分：ガス設備', '備考',
+  ];
+  const firstValues = ['機器A', '型式A', '寸法A', '容積A', '材質A胴', '材質A鏡', '使用A胴', '使用A鏡',
+    '必要A胴', '必要A鏡', '内容A', '圧力A設計', '圧力A常用', '温度A設計', '温度A常用', '特定A', '認定A', 'ガス設備A', '備考A'];
+  const secondValues = firstValues.map(value => `${value}2`);
+  secondValues[3] = '';
+  secondValues[14] = '';
+  const topLabels = Array(13).fill('');
+  topLabels[11] = '高圧ガス・ガス設備';
+  const middleLabels = Array(13).fill('');
+  Object.assign(middleLabels, { 5: '材質', 6: '使用肉厚', 7: '必要肉厚', 9: '圧力', 10: '温度' });
+  const lowerLabels = Array(13).fill('');
+  lowerLabels[11] = '及び検査の区分';
+  const gasTopLabels = Array(19).fill('');
+  gasTopLabels[16] = '高圧ガス設備';
+  const gasLabels = Array(18).fill('');
+  gasLabels[16] = 'ガス';
+  const leafLabels = Array(20).fill('');
+  Object.assign(leafLabels, { 5: '胴', 6: '鏡', 7: '胴', 8: '鏡', 9: '胴', 10: '鏡',
+    12: '設計', 13: '常用', 14: '設計', 15: '常用' });
+  const units = Array(20).fill('');
+  Object.assign(units, { 3: '（㎜）', 4: '(ｍ3)', 16: '特定', 17: '認定', 18: '設備' });
+  const rows = [
+    line(margin, [], true),
+    line(grouped, topLabels),
+    line(grouped, middleLabels),
+    line(grouped, lowerLabels),
+    line(baseLabels, ['', '機器名称', '型式', '主要寸法', '内容積', '内容物', '備考']),
+    line(gasGroup, gasTopLabels),
+    line(gasLabel, gasLabels),
+    line(body, leafLabels),
+    line(body, units),
+    line(body),
+    line(margin, [], true),
+    line(body, ['', ...firstValues]),
+    line(margin, [], true),
+    line(body, ['', ...secondValues]),
+    line(margin, [], true),
+  ];
+  const source = rows.flat();
+  const result = convertJtd(fixture(String.fromCharCode(...source, 90)));
+  assert.deepEqual(result.warnings, []);
+  const table = result.markdown.split('\n').filter(line => line.startsWith('|'));
+  assert.equal(table.length, 4);
+  assert.equal(table[0], `| ${leafHeader.join(' | ')} |`);
+  assert.equal(table[2], `| ${firstValues.join(' | ')} |`);
+  assert.equal(table[3], `| ${secondValues.join(' | ')} |`);
+  assert.doesNotMatch(result.markdown, /←M←/);
+  assert.ok(result.markdown.endsWith('Z\n'));
+  const mismatched = [...rows];
+  const wrongGroupLabels = [...middleLabels];
+  wrongGroupLabels[5] = '別の見出し';
+  mismatched[2] = line(grouped, wrongGroupLabels);
+  const fallback = readRuledTable(mismatched.flat(), 0);
+  assert.ok(fallback);
+  assert.ok(fallback.markdown.includes('別の見出し') && fallback.markdown.includes('機器A'));
+  assert.doesNotMatch(fallback.markdown, /材質・胴/);
+  const unexpectedHeader = [...rows];
+  const extraText = [...topLabels];
+  extraText[1] = '追加注記';
+  unexpectedHeader[1] = line(grouped, extraText);
+  const extraFallback = readRuledTable(unexpectedHeader.flat(), 0);
+  assert.ok(extraFallback);
+  assert.ok(extraFallback.markdown.includes('追加注記') && extraFallback.markdown.includes('機器A'));
+  assert.doesNotMatch(extraFallback.markdown, /材質・胴/);
+});
+
+function syntheticAccidentNotice({ title = '事故届書', changedLabel = false } = {}) {
+  const row = (columns, texts = []) => {
+    const prefix = [32, 4, 2, 0, 2, 0];
+    const geometry = [176, 0, 1, ...columns.flatMap(([left, right]) => [35, 0, 0, right - left])];
+    const length = 12 + prefix.length + geometry.length;
+    const cells = columns.flatMap(([left, right], index) => [28, 48, 12, 0, left, right, 255, 0, 12, 0, 48, 31,
+      ...Array.from(texts[index] ?? '', char => char.charCodeAt(0))]);
+    return [28, 16, length, 0, ...prefix, 143, geometry.length, ...geometry,
+      65535, 0, length, 0, 16, 31, ...cells, 14];
+  };
+  const header = [[4, 68], [72, 88], [92, 116], [120, 156], [160, 176]];
+  const body = [[4, 48], [52, 156], [160, 176]];
+  const boundary = () => row([[0, 0], [160, 176]], ['', '']);
+  const main = (label = '', value = '') => row(body, [label, value, '']);
+  const contacts = [
+    row([[4, 36], [40, 48], [52, 104], [108, 116], [120, 156], [160, 176]],
+      ['', '所属', '営業部', '氏名', '担当者', '']),
+    row([[4, 36], [160, 176]], ['連絡先', '']),
+    row([[4, 36], [40, 48], [52, 156], [160, 176]], ['', '電話', '03-1234-5678', '']),
+  ];
+  return [
+    boundary(),
+    row(header, ['', '※', '', '', '']),
+    row(header, ['', '一般', changedLabel ? '別の欄名' : '×整理番号', '', '']),
+    row(header, ['', '', '', '', '']),
+    row(header, [title, '液石', '', '', '']),
+    row(header, ['', '', '', '', '']),
+    row(header, ['', '冷凍', '×受理年月日', '年　月　日', '']),
+    row(header, ['', '', '', '', '']),
+    boundary(),
+    main(), main('氏名又は名称', '申請者の値'),
+    main('(事業所の名称又は販売所の名称を含む｡)'), main(),
+    boundary(),
+    main('', '〒123-4567'), main('住所又は事務所（本社）所在地'), main('', '住所記入値'),
+    boundary(),
+    main('', '〒987-6543'), main('事業所所在地'), main('', '事業所住所値'),
+    boundary(),
+    main(), main('事故発生日時', '平成5年6月7日8時9分頃（24時間制）'), main(),
+    boundary(),
+    main(), main('事故発生場所', '事故場所の値'), main(),
+    boundary(),
+    main(), main('事故の状況', '別紙「事故状況報告書」のとおり'), main(),
+    boundary(),
+    ...contacts,
+    boundary(),
+  ];
+}
+
+test('reconstructs the accident notice fields and leaves the following report prose', () => {
+  const suffix = '次ページの事故状況報告書本文';
+  const result = convertJtd(fixture(String.fromCharCode(...syntheticAccidentNotice().flat(), ...Array.from(suffix, c => c.charCodeAt(0)))));
+  assert.deepEqual(result.warnings, []);
+  assert.ok(result.markdown.startsWith('| 項目 | 記載内容 |\n'));
+  assert.match(result.markdown, /\| 帳票名 \| 事故届書 \|/);
+  assert.match(result.markdown, /\| 種別 \| 一般・液石・冷凍 \|/);
+  assert.match(result.markdown, /\| 整理番号 \| ×整理番号 \|/);
+  assert.match(result.markdown, /\| 氏名又は名称.*申請者の値/s);
+  assert.match(result.markdown, /\| 住所又は事務所（本社）所在地 \| 〒123-4567<br>住所記入値 \|/);
+  assert.match(result.markdown, /\| 事故発生日時 \| 平成5年6月7日8時9分頃（24時間制） \|/);
+  assert.match(result.markdown, /\| 連絡先（所属） \| 営業部 \|/);
+  assert.match(result.markdown, /\| 連絡先（氏名） \| 担当者 \|/);
+  assert.match(result.markdown, /\| 連絡先（電話） \| 03-1234-5678 \|/);
+  assert.ok(result.markdown.endsWith(`${suffix}\n`));
+
+  const fallback = convertJtd(fixture(String.fromCharCode(...syntheticAccidentNotice({ changedLabel: true }).flat())));
+  assert.ok(fallback.markdown.includes('別の欄名'));
+  assert.ok(fallback.markdown.includes('申請者の値'));
+  assert.doesNotMatch(fallback.markdown, /^\| 項目 \| 記載内容 \|$/m);
 });
