@@ -12,7 +12,6 @@ export function isRuledParagraph(words: number[], offset: number): boolean {
 
   return isExtendedRuledParagraph(words, offset, length);
 }
-
 function isExtendedRuledParagraph(
   words: number[], offset: number, length: number, tag = extendedGeometryOffset(words, offset),
 ): boolean {
@@ -713,6 +712,30 @@ function reconstructGrid(
     grid.splice(0, headerEnd, header);
   }
   return { grid, columnCount: starts.length };
+}
+
+// Some qualification matrices indent the second left column by four units in
+// selected bands. The differing starts represent the same logical column.
+function normalizeGasQualificationMatrix(rows: RuledCell[][], boundaries: number[]): RuledCell[][] | undefined {
+  const headerEnd = boundaries[0];
+  if (headerEnd !== 7) return;
+  const roles = [
+    [64, 76, '保安統括者'], [80, 92, '保安技術管理者'], [96, 108, '保安主任者'],
+    [112, 124, '保安係員'], [128, 140, '保安企画推進員'], [144, 156, '最高保安責任者'],
+    [160, 172, '保安監督者'],
+  ] as const;
+  const heading = (left: number, right: number) => rows.slice(0, headerEnd)
+    .map(row => row.find(cell => cell.left === left && cell.right === right)?.text ?? '')
+    .join('').replace(/\s/g, '');
+  if (heading(4, 60) !== '事業所類型' ||
+      roles.some(([left, right, text]) => heading(left, right) !== text)) return;
+  const allowed = rows.every(row => row.every(cell => {
+    if (cell.left === 4) return [8, 12, 60].includes(cell.right);
+    if (cell.left === 12 || cell.left === 16) return [60, 172].includes(cell.right);
+    return roles.some(([left, right]) => cell.left === left && cell.right === right);
+  }));
+  if (!allowed || !rows.some(row => row.some(cell => cell.left === 16))) return;
+  return rows.map(row => row.map(cell => cell.left === 16 ? { ...cell, left: 12 } : cell));
 }
 
 // An underline in a blank field can split its cell without adding a column.
@@ -2699,188 +2722,430 @@ function readApplicantBlocks(words: number[], start: number): RuledTableResult |
   return { end: table.end, markdown: renderMarkdownTable(grid, 2), recovered: false };
 }
 
-function readGasChangePermitForm(words: number[], start: number): RuledTableResult | undefined {
-  const table = readRuledRows(words, start);
-  if (!table?.extended || table.rows.length !== 30 || table.boundaries.join() !== '7,11,15,19,26,30') return;
-  const rows = table.rows;
-  const topCell = (row: number, index: number) => rows[row]?.[index];
-  const isShape = (row: number, cells: ReadonlyArray<readonly [number, number]>) => rows[row]?.length === cells.length &&
-    rows[row].every((cell, index) => cell.left === cells[index][0] && cell.right === cells[index][1]);
-  const four = [[4, 68], [72, 88], [92, 116], [120, 156]] as const;
-  const twoHeader = [[4, 68], [72, 88]] as const;
-  if (![0, 2, 4, 6].every(row => isShape(row, four)) ||
-      ![1, 3, 5].every(row => isShape(row, twoHeader)) ||
-      topCell(2, 0)?.text.trim() !== '高圧ガス製造施設等' || topCell(4, 0)?.text.trim() !== '変更許可申請書' ||
-      topCell(0, 1)?.text.trim() !== '※' || topCell(0, 2)?.text.trim() !== '×整理番号' ||
-      topCell(2, 2)?.text.trim() !== '×審査結果' || topCell(4, 2)?.text.trim() !== '×受理年月日' ||
-      topCell(6, 2)?.text.trim() !== '×許可番号' ||
-      !Array.from({ length: 19 }, (_, index) => isShape(index + 7, [[4, 48], [52, 156]])).every(Boolean) ||
-      rows[8][0].text.trim() !== '名称' || rows[9][0].text.trim() !== '(事業所の名称を含む｡)' ||
-      rows[13][0].text.trim() !== '事務所（本社）所在地' || rows[17][0].text.trim() !== '事業所所在地' ||
-      rows[22][0].text.trim() !== '変更の種類' ||
-      !isShape(26, [[4, 32], [36, 48], [52, 104], [108, 116], [120, 156]]) ||
-      rows[26][1].text.trim() !== '所属' || rows[26][3].text.trim() !== '氏名' ||
-      !isShape(27, [[4, 32]]) || rows[27][0].text.trim() !== '連絡先' ||
-      !isShape(28, [[4, 32], [36, 48], [52, 156]]) || rows[28][1].text.trim() !== '電話' ||
-      !isShape(29, [[4, 32], [36, 48], [52, 156]]) || rows[29][1].text.trim() !== 'e-mail') return;
-  const topGrid = [
-    [escapeTableCell(`${topCell(2, 0)!.text.trim()}\n${topCell(4, 0)!.text.trim()}`), '※', '×整理番号', ''],
-    ['↑M↑', '一般', '', ''], ['↑M↑', '', '×審査結果', ''], ['↑M↑', '液石', '', ''],
-    ['↑M↑', '', '×受理年月日', escapeTableCell(topCell(4, 3)!.text.trim())],
-    ['↑M↑', '特定', '', ''], ['↑M↑', '', '×許可番号', ''],
+function gasDisqualificationSections(
+  reasonRows: RuledCell[][], contactRows: RuledCell[][], contactLabelRight: number,
+): string[] | undefined {
+  if (reasonRows.length !== 13 || contactRows.length !== 4) return;
+  const shape = (row: RuledCell[], spans: ReadonlyArray<readonly [number, number]>) =>
+    row.length === spans.length && row.every((cell, i) => cell.left === spans[i][0] && cell.right === spans[i][1]);
+  const reasons = [[4, 36], [40, 128], [132, 156]] as const;
+  const contactHeader = [[4, 36], [40, contactLabelRight], [56, 104], [108, 116], [120, 156]] as const;
+  const contactLine = [[4, 36], [40, contactLabelRight], [56, 156]] as const;
+  if (!reasonRows.every(row => shape(row, reasons) || shape(row, [[4, 36]])) ||
+      !shape(contactRows[0], contactHeader) || !shape(contactRows[1], [[4, 36]]) ||
+      !shape(contactRows[2], contactLine) || !shape(contactRows[3], contactLine)) return;
+  const label = reasonRows.map(row => row.find(cell => cell.left === 4)?.text.trim() ?? '')
+    .filter(Boolean).join('');
+  if (label !== '欠格事由に関する事項' || contactRows[1][0].text.trim() !== '連絡先' ||
+      contactRows[0][1].text.trim() !== '所属' || contactRows[0][3].text.trim() !== '氏名' ||
+      contactRows[2][1].text.trim() !== '電話' || contactRows[3][1].text.trim() !== 'e-mail') return;
+  const items: Array<{ lines: string[]; values: string[] }> = [];
+  for (const row of reasonRows) {
+    const content = row.find(cell => cell.left === 40)?.text.trim() ?? '';
+    const value = row.find(cell => cell.left === 132)?.text.trim() ?? '';
+    if (/^[1-4](?:\.|\s|　)/.test(content)) items.push({ lines: [content], values: value ? [value] : [] });
+    else if (content) {
+      if (!items.length) return;
+      items.at(-1)!.lines.push(content);
+      if (value) items.at(-1)!.values.push(value);
+    } else if (value) {
+      if (!items.length) return;
+      items.at(-1)!.values.push(value);
+    }
+  }
+  if (items.length !== 4 || items.map(item => item.lines[0][0]).join() !== '1,2,3,4' ||
+      items.some(item => !item.lines.length)) return;
+  const content = items.flatMap(item => item.lines).join('').replace(/\s/g, '');
+  if (!content.includes('高圧ガス保安法第38条') || !content.includes('成年被後見人')) return;
+  const render = (grid: string[][]) => renderMarkdownTable(
+    grid.map(row => row.map(escapeTableCell)), grid[0].length,
+  );
+  return [
+    '欠格事由に関する事項',
+    render([['内容', '記入欄'], ...items.map(item => [item.lines.join('\n'), item.values.join('\n')])]),
+    '連絡先',
+    render([
+      ['項目', '記入欄'], ['所属', contactRows[0][2].text.trim()], ['氏名', contactRows[0][4].text.trim()],
+      [contactRows[2][1].text.trim(), contactRows[2][2].text.trim()],
+      [contactRows[3][1].text.trim(), contactRows[3][2].text.trim()],
+    ]),
   ];
-  const segments: Array<[number, number]> = [[7, 11], [11, 15], [15, 19], [19, 26]];
-  const sections = segments.map(([from, to]) => [
-    rows.slice(from, to).map(row => row[0].text.trim()).filter(Boolean).join('\n'),
-    rows.slice(from, to).map(row => row[1].text.trim()).filter(Boolean).join('\n'),
-  ].map(escapeTableCell));
-  const contact = [
-    ['所属・氏名', ''], ['電話', rows[28][2].text.trim()], ['e-mail', rows[29][2].text.trim()],
-  ].map(row => row.map(escapeTableCell));
+}
+
+function readGasDisqualificationBlock(words: number[], start: number): RuledTableResult | undefined {
+  const table = readRuledRows(words, start);
+  if (!table?.extended || table.firstRecoveredRow !== undefined || table.rows.length !== 17 ||
+      table.boundaries.join() !== '13,17') return;
+  const sections = gasDisqualificationSections(table.rows.slice(0, 13), table.rows.slice(13), 52);
+  if (!sections) return;
+  return { end: table.end, markdown: sections.join('\n\n'), recovered: false };
+}
+
+// Horizontal rules delimit logical fields. Read every physical line in each band.
+function fieldBands(rows: RuledCell[][], boundaries: number[], start: number, end: number): string[][] {
+  const fields: string[][] = [];
+  for (const next of boundaries) {
+    if (next <= start) continue;
+    if (next > end) break;
+    const lines = rows.slice(start, next);
+    fields.push([0, 1].map(column => lines.map(row => row[column].text.trim()).filter(Boolean).join('\n')));
+    start = next;
+  }
+  return fields;
+}
+
+// A trailing margin cell can carry the horizontal rule on a line of its own.
+// Keep the rule at the preceding data row and decline any populated margin.
+function stripRuledMargin(source: RuledCell[][], rules: number[], left: number, right: number) {
+  const rows: RuledCell[][] = [];
+  const boundaries: number[] = [];
+  for (const [index, row] of source.entries()) {
+    const edge = row.at(-1)!;
+    if (edge.left !== left || edge.right !== right || edge.text.trim()) return;
+    if (row.length > 1) rows.push(row.slice(0, -1));
+    if (rules.includes(index + 1) && rows.length) boundaries.push(rows.length);
+  }
+  return { rows, boundaries };
+}
+
+// The accident notice is stored as several ruled groups separated by empty
+// boundary paragraphs. Match each group and preserve the separate report as prose.
+function skipAccidentNoticeBoundary(words: number[], start: number): number | undefined {
+  const length = words[start + 2];
+  if (!isRuledParagraph(words, start) || !isExtendedRuledParagraph(words, start, length)) return;
+  const tag = extendedGeometryOffset(words, start);
+  if (words[tag + 2] !== 176) return;
+
+  const spans: string[] = [];
+  let p = start + length;
+  while (isRuledCell(words, p)) {
+    const left = words[p + 4], right = words[p + 5];
+    if (!((left === 0 && right === 0) || (left === 160 && right === 176))) return;
+    spans.push(`${left}:${right}`);
+    p += 12;
+  }
+  if (words[p] === 10 && words[p + 1] === 14) p += 2;
+  if (words[p] !== 14 || !['0:0,160:176', '160:176'].includes(spans.join(','))) return;
+  return p + 1;
+}
+
+function readAccidentNoticeForm(words: number[], start: number): RuledTableResult | undefined {
+  let cursor = skipAccidentNoticeBoundary(words, start) ?? start;
+  const readGroup = (count: number) => {
+    const table = readRuledRows(words, cursor, false, count);
+    if (!table?.extended || table.firstRecoveredRow !== undefined || table.rows.length !== count) return;
+    cursor = table.end;
+    return table;
+  };
+  const skipBoundary = () => {
+    const next = skipAccidentNoticeBoundary(words, cursor);
+    if (next === undefined) return false;
+    cursor = next;
+    return true;
+  };
+  const cellText = (row: RuledCell[], left: number, right: number) =>
+    row.find(cell => cell.left === left && cell.right === right)?.text.trim() ?? '';
+
+  const header = readGroup(7);
+  if (!header) return;
+  const headerSpans = ['4:68', '72:88', '92:116', '120:156', '160:176'];
+  if (header.rows.some((row, index) => {
+    const spans = row.map(cell => `${cell.left}:${cell.right}`);
+    return index === 3
+      ? !(['4:68,72:88,160:176', headerSpans.join(',')].includes(spans.join(',')))
+      : spans.join(',') !== headerSpans.join(',');
+  })) return;
+  const headerCell = (row: number, left: number, right: number) => cellText(header.rows[row], left, right);
+  const title = headerCell(3, 4, 68);
+  const categories = [headerCell(1, 72, 88), headerCell(3, 72, 88), headerCell(5, 72, 88)];
+  const recordNumber = headerCell(1, 92, 116);
+  const receivedDateLabel = headerCell(5, 92, 116);
+  const receivedDateValue = headerCell(5, 120, 156);
+  if (title !== '事故届書' || categories.join() !== '一般,液石,冷凍' ||
+      recordNumber !== '×整理番号' || receivedDateLabel !== '×受理年月日' ||
+      !receivedDateValue.includes('年') || !receivedDateValue.includes('月') || !receivedDateValue.includes('日')) return;
+  if (!skipBoundary()) return;
+
+  const mainShape = (rows: RuledCell[][]) => rows.every(row => row.length === 3 &&
+    row[0].left === 4 && row[0].right === 48 && row[1].left === 52 && row[1].right === 156 &&
+    row[2].left === 160 && row[2].right === 176);
+  const readField = (count: number, requiredLabel: string, additionalLabel?: string) => {
+    const table = readGroup(count);
+    if (!table || !mainShape(table.rows)) return;
+    const label = table.rows.map(row => row[0].text.trim()).filter(Boolean).join('\n');
+    const value = table.rows.map(row => row[1].text.trim()).filter(Boolean).join('\n');
+    if (!label.includes(requiredLabel) || (additionalLabel && !label.includes(additionalLabel))) return;
+    return { label, value };
+  };
+  const fields: Array<{ label: string; value: string }> = [];
+  for (const [count, label, additionalLabel] of [
+    [4, '氏名又は名称', '事業所の名称又は販売所の名称'],
+    [3, '住所又は事務所（本社）所在地', undefined],
+    [3, '事業所所在地', undefined],
+    [3, '事故発生日時', undefined],
+    [3, '事故発生場所', undefined],
+    [3, '事故の状況', undefined],
+  ] as const) {
+    const field = readField(count, label, additionalLabel);
+    if (!field || !skipBoundary()) return;
+    fields.push(field);
+  }
+
+  const contacts = readGroup(3);
+  if (!contacts) return;
+  const [contactHeading, contactDetails, phone] = contacts.rows;
+  const contactShape = contactHeading.length === 6 &&
+    [[4, 36], [40, 48], [52, 104], [108, 116], [120, 156], [160, 176]]
+      .every(([left, right], index) => contactHeading[index].left === left && contactHeading[index].right === right) &&
+    contactDetails.length === 2 && contactDetails[0].left === 4 && contactDetails[0].right === 36 &&
+    contactDetails[1].left === 160 && contactDetails[1].right === 176 &&
+    phone.length === 4 && [[4, 36], [40, 48], [52, 156], [160, 176]]
+      .every(([left, right], index) => phone[index].left === left && phone[index].right === right);
+  if (!contactShape || cellText(contactHeading, 40, 48) !== '所属' ||
+      cellText(contactHeading, 108, 116) !== '氏名' || cellText(contactDetails, 4, 36) !== '連絡先' ||
+      cellText(phone, 40, 48) !== '電話') return;
+  const contactValues = [
+    ['連絡先（所属）', cellText(contactHeading, 52, 104)],
+    ['連絡先（氏名）', cellText(contactHeading, 120, 156)],
+    ['連絡先（電話）', cellText(phone, 52, 156)],
+  ];
+  if (!skipBoundary()) return;
+
+  const grid = [
+    ['項目', '記載内容'],
+    ['帳票名', title],
+    ['記号', headerCell(0, 72, 88)],
+    ['種別', categories.join('・')],
+    ['整理番号', recordNumber],
+    ['受理年月日', `${receivedDateLabel} ${receivedDateValue}`],
+    ...fields.map(field => [field!.label, field!.value]),
+    ...contactValues,
+  ];
   return {
-    end: table.end,
-    markdown: [renderMarkdownTable(topGrid, 4),
-      renderMarkdownTable([['項目', '記入欄'], ...sections], 2), '連絡先',
-      renderMarkdownTable([['項目', '記入欄'], ...contact], 2)].join('\n\n'),
-    recovered: table.firstRecoveredRow !== undefined,
+    end: cursor,
+    markdown: renderMarkdownTable(grid.map(row => row.map(escapeTableCell)), 2),
+    recovered: false,
   };
 }
 
-function readGasCompletionInspectionForm(words: number[], start: number): RuledTableResult | undefined {
-  const table = readRuledRows(words, start);
-  if (!table?.extended || table.rows.length !== 26 || table.boundaries.join() !== '7,9,13,17,19,22,26') return;
-  const rows = table.rows;
-  const shape = (row: number, cells: ReadonlyArray<readonly [number, number]>) => rows[row]?.length === cells.length &&
-    rows[row].every((cell, index) => cell.left === cells[index][0] && cell.right === cells[index][1]);
-  const four = [[4, 68], [72, 88], [92, 116], [120, 156]] as const;
-  const twoHeader = [[4, 68], [72, 88]] as const;
-  if (![0, 2, 4, 6].every(row => shape(row, four)) || ![1, 3, 5].every(row => shape(row, twoHeader)) ||
-      rows[0][1].text.trim() !== '※' || rows[0][2].text.trim() !== '×整理番号' ||
-      rows[2][2].text.trim() !== '×審査結果' || rows[4][2].text.trim() !== '×受理年月日' ||
-      rows[6][2].text.trim() !== '×許可番号' || rows[3][0].text.trim() !== '製造施設完成検査申請書' ||
-      !Array.from({ length: 12 }, (_, i) => shape(i + 7, [[4, 48], [52, 156]])).every(Boolean) ||
-      rows[7][0].text.trim() !== '名称' || rows[8][0].text.trim() !== '(事業所の名称を含む｡)' ||
-      rows[11][0].text.trim() !== '事務所(本社)所在地' || rows[15][0].text.trim() !== '事業所所在地' ||
-      rows[17][0].text.trim() !== '許可年月日及び' || rows[18][0].text.trim() !== '許可番号' ||
-      rows[17][1].text.trim() !== '平成　　　年　　　月　　　日' ||
-      rows[18][1].text.trim() !== '福島県指令消第　　　　　号' || rows[20][0].text.trim() !== '完成年月日' ||
-      !shape(22, [[4, 32], [36, 48], [52, 104], [108, 116], [120, 156]]) ||
-      rows[22][1].text.trim() !== '所属' || rows[22][3].text.trim() !== '氏名' ||
-      !shape(23, [[4, 32]]) || rows[23][0].text.trim() !== '連絡先' ||
-      !shape(24, [[4, 32], [36, 48], [52, 156]]) || rows[24][1].text.trim() !== '電話' ||
-      !shape(25, [[4, 32], [36, 48], [52, 156]]) || rows[25][1].text.trim() !== 'e-mail') return;
-  const topGrid = [
-    ['製造施設完成検査申請書', '※', '×整理番号', ''], ['↑M↑', '一般', '', ''],
-    ['↑M↑', '', '×審査結果', ''], ['↑M↑', '液石', '', ''],
-    ['↑M↑', '', '×受理年月日', escapeTableCell(rows[4][3].text.trim())],
-    ['↑M↑', '特定', '', ''], ['↑M↑', '', '×許可番号', ''],
-  ];
-  const segments: Array<[number, number]> = [[7, 9], [9, 13], [13, 17], [17, 19], [19, 22]];
-  const sections = segments.map(([from, to]) => [
-    rows.slice(from, to).map(row => row[0].text.trim()).filter(Boolean).join('\n'),
-    rows.slice(from, to).map(row => row[1].text.trim()).filter(Boolean).join('\n'),
-  ].map(escapeTableCell));
-  const contact = [['所属・氏名', ''], ['電話', rows[24][2].text.trim()], ['e-mail', rows[25][2].text.trim()]]
-    .map(row => row.map(escapeTableCell));
-  return { end: table.end,
-    markdown: [renderMarkdownTable(topGrid, 4), renderMarkdownTable([['項目', '記入欄'], ...sections], 2),
-      '連絡先', renderMarkdownTable([['項目', '記入欄'], ...contact], 2)].join('\n\n'),
-    recovered: table.firstRecoveredRow !== undefined };
+function readGasForm(words: number[], start: number): RuledTableResult | undefined {
+  const tag = extendedGeometryOffset(words, start);
+  if (words[tag + 2] !== 160) return;
+  // Allow one extra row to detect an unclosed or longer grid.
+  const table = readRuledRows(words, start, false, 43);
+  if (!table?.extended) return;
+  const bordered = table.rows[0]?.at(-1)?.left === 158;
+  const grid = bordered ? stripRuledMargin(table.rows, table.boundaries, 158, 160) : table;
+  if (!grid || table.boundaries.at(-1) !== table.rows.length) return;
+  const { rows, boundaries } = grid;
+  const layout = boundaries.join();
+  const change = layout === '7,11,15,19,26,30';
+  const inspection = layout === '7,9,13,17,19,22,26';
+  const prevention = layout === '7,11,15,19,23';
+  const officer = layout === '7,11,15,19,20,21,24,27,28,31';
+  const safety = layout === '7,10,14,18,21,26,29,33';
+  const manufacturing = layout === '7,9,13,17,20,33,37';
+  if (bordered ? !safety : !change && !inspection && !prevention && !officer && !manufacturing) return;
+
+  const shape = (row: RuledCell[], spans: ReadonlyArray<readonly [number, number]>) =>
+    row.length === spans.length && row.every((cell, i) => cell.left === spans[i][0] && cell.right === spans[i][1]);
+  const inset = bordered ? 2 : 0;
+  const header = change || inspection || safety || manufacturing
+    ? [[4, 68 - inset], [72 - inset, 88 - inset], [92 - inset, 116 - inset], [120 - inset, 156 - inset]] as const
+    : [[4, 64], [68, 76], [80, 88], [92, 116], [120, 156]] as const;
+  const top = rows.slice(0, 7);
+  const labels = (row: RuledCell[]) => row.map(cell => cell.text.trim());
+  const fieldEnd = boundaries.at(-2)!;
+  const bodyEnd = officer ? 21 : manufacturing ? 20 : fieldEnd;
+  const labelEnd = 48 - inset, valueStart = 52 - inset, valueEnd = 156 - inset;
+  const pair = [[4, labelEnd], [valueStart, valueEnd]] as const;
+  if (!top.every((row, i) => shape(row, (header.length === 4 ? i % 2 === 1 : i === 3) ? header.slice(0, -2) : header)) ||
+      !rows.slice(7, bodyEnd).every(row => shape(row, pair))) return;
+  const title = top.map(row => row[0].text.trim()).filter(Boolean).join('\n');
+  if (safety) {
+    if (rows[5][0].text.trim() !== '保安検査受検届書' ||
+        !rows[1][0].text.includes('高圧ガス保安協会') || !rows[3][0].text.includes('指定保安検査機関')) return;
+  } else if (header.length === 4) {
+    const expectedTitle = change ? '高圧ガス製造施設等\n変更許可申請書' : manufacturing
+      ? '高圧ガス製造許可申請書' : '製造施設完成検査申請書';
+    if (title !== expectedTitle) return;
+  }
+  if (header.length === 4) {
+    if (rows[0][1].text.trim() !== '※' ||
+        [0, 2, 4, 6].map(i => rows[i][2].text.trim()).join() !== '×整理番号,×審査結果,×受理年月日,×許可番号') return;
+  } else if (title !== (officer ? '高圧ガス保安統括者届書' : '危害予防規程届書') ||
+      rows[0][1].text.trim() !== '※' || rows[0][2].text.trim() !== '※' ||
+      rows[1][3].text.trim() !== '×整理番号' || rows[5][3].text.trim() !== '×受理年月日') return;
+
+  const fields = fieldBands(rows, boundaries, 7, bodyEnd);
+  if (fields[0][0] !== '名称\n(事業所の名称を含む｡)' ||
+      fields[1][0].replace('（本社）', '(本社)') !== '事務所(本社)所在地' || fields[2][0] !== '事業所所在地' ||
+      (safety && (fields[3][0] !== '検査を受けた特定施設' || fields[4][0] !== '保安検査証の検査番号' ||
+        fields[5][0] !== '検査を受けた年月日')) ||
+      (change && fields[3][0] !== '変更の種類') ||
+      (inspection && (fields[3][0] !== '許可年月日及び\n許可番号' || fields[4][0] !== '完成年月日')) ||
+      (manufacturing && fields[3][0] !== '製造する\n高圧ガスの種類') ||
+      (officer && (fields[3][0] !== '保安統括者の区分' || fields[4][0] !== '製造施設の区分'))) return;
+
+  const render = (grid: string[][]) => renderMarkdownTable(grid.map(row => row.map(escapeTableCell)), grid[0].length);
+  const topGrid = top.map((row, i) => {
+    const cells = labels(row);
+    // The inspection choices and the form title share the left panel.
+    cells[0] = i === 0 ? title : '↑M↑';
+    while (cells.length < header.length) cells.push('');
+    return cells;
+  });
+  const parts = [render(topGrid), render([['項目', '記入欄'], ...fields])];
+  if (officer) {
+    const role = [[4, 8], [12, 48], [52, 100], [104, 156]] as const;
+    const roles = [['区分', '項目', '記入欄1', '記入欄2']];
+    for (const from of [21, 24]) {
+      const [first, middle, last] = rows.slice(from, from + 3);
+      if (!shape(first, role) || !shape(middle, [[4, 8]]) || !shape(last, role) ||
+          first[1].text.trim() !== '製造保安責任者免状の種類' || last[1].text.trim() !== '保安統括者の氏名') return;
+      const label = [first, middle, last].map(row => row[0].text.trim()).join('');
+      if (label !== (from === 21 ? '選任' : '解任')) return;
+      roles.push([label, ...labels(first).slice(1)], ['↑M↑', ...labels(last).slice(1)]);
+    }
+    if (!rows.slice(27).every(row => shape(row, pair))) return;
+    const dates = fieldBands(rows, boundaries, 27, rows.length);
+    if (dates[0][0] !== '選任・解任年月日' || dates[1][0] !== '解任の理由') return;
+    parts.push(render(roles), render([['項目', '記入欄'], ...dates]));
+  } else if (manufacturing) {
+    const sections = gasDisqualificationSections(rows.slice(20, 33), rows.slice(33), 54);
+    if (!sections) return;
+    parts.push(...sections);
+  } else {
+    const [person, caption, phone, email] = rows.slice(fieldEnd);
+    const captionSpan = [4, 32 - inset] as const;
+    const labelSpan = [36 - inset, labelEnd] as const;
+    const line = [captionSpan, labelSpan, [valueStart, valueEnd]] as const;
+    if (!shape(person, [captionSpan, labelSpan, [valueStart, 104 - inset], [108 - inset, 116 - inset], [120 - inset, valueEnd]]) ||
+        !shape(caption, [captionSpan]) || !shape(phone, line) || !shape(email, line) ||
+        person[1].text.trim() !== '所属' || person[3].text.trim() !== '氏名' ||
+        phone[1].text.trim() !== '電話' || email[1].text.trim() !== 'e-mail') return;
+    const heading = rows.slice(fieldEnd).map(row => row[0].text.trim()).join('');
+    if (heading !== '連絡先') return;
+    const [, department, unit, name, value] = labels(person);
+    parts.push(heading, render([['項目', '記入欄'], [department, unit], [name, value],
+      labels(phone).slice(1), labels(email).slice(1)]));
+  }
+  return { end: table.end, markdown: parts.join('\n\n'), recovered: table.firstRecoveredRow !== undefined };
 }
 
-function readGasPreventionRulesNotice(words: number[], start: number): RuledTableResult | undefined {
-  const table = readRuledRows(words, start);
-  if (!table?.extended || table.rows.length !== 23 || table.boundaries.join() !== '7,11,15,19,23') return;
-  const rows = table.rows;
-  const shape = (row: number, cells: ReadonlyArray<readonly [number, number]>) => rows[row]?.length === cells.length &&
-    rows[row].every((cell, index) => cell.left === cells[index][0] && cell.right === cells[index][1]);
-  const five = [[4, 64], [68, 76], [80, 88], [92, 116], [120, 156]] as const;
-  const headerThree = [[4, 64], [68, 76], [80, 88]] as const;
-  if (![0, 1, 2, 4, 5, 6].every(row => shape(row, five)) || !shape(3, headerThree) ||
-      rows[0][1].text.trim() !== '※' || rows[0][2].text.trim() !== '※' ||
-      rows[1][1].text.trim() !== '一般' || rows[1][3].text.trim() !== '×整理番号' ||
-      rows[2][2].text.trim() !== '制定' || rows[3][0].text.trim() !== '危害予防規程届書' ||
-      rows[3][1].text.trim() !== '液石' || rows[4][2].text.trim() !== '変更' ||
-      rows[5][1].text.trim() !== '特定' || rows[5][3].text.trim() !== '×受理年月日' ||
-      !Array.from({ length: 12 }, (_, i) => shape(i + 7, [[4, 48], [52, 156]])).every(Boolean) ||
-      rows[8][0].text.trim() !== '名称' || rows[9][0].text.trim() !== '(事業所の名称を含む｡)' ||
-      rows[13][0].text.trim() !== '事務所（本社）所在地' || rows[17][0].text.trim() !== '事業所所在地' ||
-      !shape(19, [[4, 32], [36, 48], [52, 104], [108, 116], [120, 156]]) ||
-      rows[19][1].text.trim() !== '所属' || rows[19][3].text.trim() !== '氏名' ||
-      !shape(20, [[4, 32]]) || rows[20][0].text.trim() !== '連絡先' ||
-      !shape(21, [[4, 32], [36, 48], [52, 156]]) || rows[21][1].text.trim() !== '電話' ||
-      !shape(22, [[4, 32], [36, 48], [52, 156]]) || rows[22][1].text.trim() !== 'e-mail') return;
-  const topGrid = [
-    ['危害予防規程届書', '※', '※', '', ''], ['↑M↑', '一般', '', '×整理番号', ''],
-    ['↑M↑', '', '制定', '', ''], ['↑M↑', '液石', '', '', ''],
-    ['↑M↑', '', '変更', '', ''], ['↑M↑', '特定', '', '×受理年月日', escapeTableCell(rows[5][4].text.trim())],
-    ['↑M↑', '', '', '', ''],
-  ];
-  const sections = [[7, 11], [11, 15], [15, 19]].map(([from, to]) => [
-    rows.slice(from, to).map(row => row[0].text.trim()).filter(Boolean).join('\n'),
-    rows.slice(from, to).map(row => row[1].text.trim()).filter(Boolean).join('\n'),
-  ].map(escapeTableCell));
-  const contact = [['所属・氏名', ''], ['電話', rows[21][2].text.trim()], ['e-mail', rows[22][2].text.trim()]]
-    .map(row => row.map(escapeTableCell));
-  return { end: table.end,
-    markdown: [renderMarkdownTable(topGrid, 5), renderMarkdownTable([['項目', '記入欄'], ...sections], 2),
-      '連絡先', renderMarkdownTable([['項目', '記入欄'], ...contact], 2)].join('\n\n'),
-    recovered: table.firstRecoveredRow !== undefined };
+function gasOrganizationIntro(rows: RuledCell[][]): string[] | undefined {
+  const shape = (row: RuledCell[], spans: ReadonlyArray<readonly [number, number]>) =>
+    row.length === spans.length && row.every((cell, i) => cell.left === spans[i][0] && cell.right === spans[i][1]);
+  if (rows.length < 7 || !shape(rows[0], [[0, 88]]) || !shape(rows[1], [[0, 88], [92, 156]]) ||
+      !rows.slice(2, 4).every(row => shape(row, [[4, 36], [40, 156]])) ||
+      !shape(rows[4], [[4, 36], [40, 88], [92, 116], [120, 156]]) ||
+      !shape(rows[5], [[4, 36], [40, 88], [92, 156]]) || !shape(rows[6], [[4, 156]])) return;
+  const render = (grid: string[][], columns: number) =>
+    renderMarkdownTable(grid.map(row => row.map(escapeTableCell)), columns);
+  const cellText = (row: RuledCell[]) => row.map(cell => cell.text);
+  const metadata = render([['項目', '記入欄'], cellText(rows[2]), cellText(rows[3])], 2);
+  const contacts = [render([['項目', '記入欄', '項目', '記入欄'], cellText(rows[4])], 4),
+    render([['項目', '記入欄'], [rows[5][0].text, rows[5][1].text], ['', rows[5][2].text]], 2)].join('\n\n');
+  return [rows[0][0].text, cellText(rows[1]).filter(text => text.trim()).join('\n'), metadata,
+    contacts, rows[6][0].text].filter(part => part.length > 0);
 }
 
-function readGasOfficerAppointmentNotice(words: number[], start: number): RuledTableResult | undefined {
+function readGasOrganizationTail(words: number[], start: number): { end: number; row: RuledCell[] } | undefined {
+  // Large charts store the final eight cells in a separate paragraph, with three style records between cells.
+  if (!isRuledParagraph(words, start) || words[start + 2] !== 51 || words[start + 4] !== 143 ||
+      words[start + 5] !== 39 || words[start + 6] !== 160) return;
+  const spans = [[4, 8], [12, 16], [20, 48], [52, 68], [72, 100], [104, 116], [120, 136], [140, 156]] as const;
+  const row: RuledCell[] = [];
+  let cursor = start + words[start + 2];
+  for (const [left, right] of spans) {
+    for (const mark of [
+      [0x1c, 0, 12, 0, 71, 0, 5, 528, 12, 0, 0, 0x1f],
+      [0x1c, 1, 7, 0, 0, 1, 29, 6, 30, 5, 0, 1, 0x1f],
+      [0x1c, 1, 7, 0, 1, 257, 29, 65289, 30, 5, 0, 1, 0x1f],
+    ]) {
+      if (mark.every((value, index) => words[cursor + index] === value)) cursor += mark.length;
+    }
+    if (!isRuledCell(words, cursor) || words[cursor + 4] !== left || words[cursor + 5] !== right) return;
+    const replaced = words[cursor + 11] !== 0x1f;
+    cursor += 12;
+    let text = '';
+    while (true) {
+      while (words[cursor] >= 0x20 || words[cursor] === 0x0a) text += String.fromCharCode(words[cursor++]);
+      if (words[cursor] !== 0x1c) break;
+      const end = visibleFieldEnd(words, cursor);
+      if (end === undefined) break;
+      for (let i = cursor + 19; i < end; i++) text += String.fromCharCode(words[i]);
+      cursor = end + 5;
+    }
+    if (replaced && words[cursor] === 0x1f && (words[cursor + 1] === 14 || words[cursor + 1] === 0x1c)) cursor++;
+    row.push({ left, right, text });
+  }
+  if (words[cursor] !== 14) return;
+  return { end: cursor + 1, row };
+}
+
+function readGasOrganizationChart(words: number[], start: number): RuledTableResult | undefined {
   const table = readRuledRows(words, start);
-  if (!table?.extended || table.rows.length !== 31 || table.boundaries.join() !== '7,11,15,19,20,21,24,27,28,31') return;
-  const rows = table.rows;
-  const shape = (row: number, cells: ReadonlyArray<readonly [number, number]>) => rows[row]?.length === cells.length &&
-    rows[row].every((cell, index) => cell.left === cells[index][0] && cell.right === cells[index][1]);
-  const five = [[4, 64], [68, 76], [80, 88], [92, 116], [120, 156]] as const;
-  const headerThree = [[4, 64], [68, 76], [80, 88]] as const;
-  const two = [[4, 48], [52, 156]] as const;
-  const role = [[4, 8], [12, 48], [52, 100], [104, 156]] as const;
-  if (![0, 1, 2, 4, 5, 6].every(row => shape(row, five)) || !shape(3, headerThree) ||
-      rows[0][1].text.trim() !== '※' || rows[0][2].text.trim() !== '※' ||
-      rows[1][1].text.trim() !== '一般' || rows[1][3].text.trim() !== '×整理番号' ||
-      rows[2][2].text.trim() !== '選任' || rows[3][0].text.trim() !== '高圧ガス保安統括者届書' ||
-      rows[3][1].text.trim() !== '液石' || rows[5][1].text.trim() !== '特定' || rows[5][2].text.trim() !== '解任' ||
-      rows[5][3].text.trim() !== '×受理年月日' ||
-      !Array.from({ length: 12 }, (_, i) => shape(i + 7, two)).every(Boolean) ||
-      rows[8][0].text.trim() !== '名称' || rows[9][0].text.trim() !== '(事業所の名称を含む｡)' ||
-      rows[12][0].text.trim() !== '事務所（本社）所在地' || rows[16][0].text.trim() !== '事業所所在地' ||
-      !shape(19, two) || rows[19][0].text.trim() !== '保安統括者の区分' ||
-      !shape(20, two) || rows[20][0].text.trim() !== '製造施設の区分' ||
-      ![21, 23, 24, 26].every(row => shape(row, role)) ||
-      ![22, 25].every(row => shape(row, [[4, 8]])) ||
-      rows[21][0].text.trim() !== '選' || rows[21][1].text.trim() !== '製造保安責任者免状の種類' ||
-      rows[23][0].text.trim() !== '任' || rows[23][1].text.trim() !== '保安統括者の氏名' ||
-      rows[24][0].text.trim() !== '解' || rows[24][1].text.trim() !== '製造保安責任者免状の種類' ||
-      rows[26][0].text.trim() !== '任' || rows[26][1].text.trim() !== '保安統括者の氏名' ||
-      ![27, 28, 29, 30].every(row => shape(row, two)) ||
-      rows[27][0].text.trim() !== '選任・解任年月日' || rows[29][0].text.trim() !== '解任の理由') return;
-  const topGrid = [
-    ['高圧ガス保安統括者届書', '※', '※', '', ''], ['↑M↑', '一般', '', '×整理番号', ''],
-    ['↑M↑', '', '選任', '', ''], ['↑M↑', '液石', '', '', ''],
-    ['↑M↑', '', '', '', ''], ['↑M↑', '特定', '解任', '×受理年月日', escapeTableCell(rows[5][4].text.trim())],
-    ['↑M↑', '', '', '', ''],
-  ];
-  const sections: Array<[number, number]> = [[7, 11], [11, 15], [15, 19], [19, 20], [20, 21]];
-  const fields = sections.map(([from, to]) => [
-    rows.slice(from, to).map(row => row[0].text.trim()).filter(Boolean).join('\n'),
-    rows.slice(from, to).map(row => row[1].text.trim()).filter(Boolean).join('\n'),
-  ].map(escapeTableCell));
-  const roles = [
-    ['区分', '項目', '記入欄1', '記入欄2'],
-    ['選任', '製造保安責任者免状の種類', '', ''], ['↑M↑', '保安統括者の氏名', '', ''],
-    ['解任', '製造保安責任者免状の種類', '', ''], ['↑M↑', '保安統括者の氏名', '', ''],
-  ].map(row => row.map(escapeTableCell));
-  const dates = [
-    ['項目', '記入欄'], [rows[27][0].text.trim(), rows[27][1].text.trim()],
-    ['解任の理由', rows[29][1].text.trim()],
-  ].map(row => row.map(escapeTableCell));
-  return { end: table.end,
-    markdown: [renderMarkdownTable(topGrid, 5), renderMarkdownTable([['項目', '記入欄'], ...fields], 2),
-      renderMarkdownTable(roles, 4), renderMarkdownTable(dates, 2)].join('\n\n'),
-    recovered: table.firstRecoveredRow !== undefined };
+  const rows = table?.rows;
+  if (!table?.extended || table.firstRecoveredRow !== undefined || !rows) return;
+  const shape = (row: RuledCell[], spans: ReadonlyArray<readonly [number, number]>) =>
+    row.length === spans.length && row.every((cell, i) => cell.left === spans[i][0] && cell.right === spans[i][1]);
+  const six = [[4, 48], [52, 68], [72, 100], [104, 116], [120, 136], [140, 156]] as const;
+  const sixIndented = [[8, 48], ...six.slice(1)] as const;
+  const detail = [[4, 8], [12, 16], [20, 48], ...six.slice(1)] as const;
+  const detailMargin = [[4, 8], [12, 16]] as const;
+  const detailLabel = [[4, 8], [12, 16], [20, 48]] as const;
+  const render = (grid: string[][], columns: number) =>
+    renderMarkdownTable(grid.map(row => row.map(escapeTableCell)), columns);
+  const cellText = (row: RuledCell[]) => row.map(cell => cell.text);
+  const pad = (row: RuledCell[], count: number) => [...cellText(row), ...Array(Math.max(0, count - row.length)).fill('')];
+
+  if (rows.length === 27 && table.boundaries.join() === '1,2,3,4,5,6,7,8,11,12,19,20,27') {
+    const intro = gasOrganizationIntro(rows);
+    if (!intro || !shape(rows[7], six) ||
+        (rows[7][0].text.trim() !== '保安統括者等の区分' && rows[7][0].text.trim() !== '保安責任者等の区分') ||
+        !rows.slice(8, 11).every(row => shape(row, [[4, 48]]) || shape(row, six)) ||
+        !shape(rows[11], [[4, 156]]) || !shape(rows[19], [[4, 156]]) ||
+        !rows[11][0].text.trim().startsWith('製造施設の区分') ||
+        !rows[19][0].text.trim().startsWith('製造施設の区分') ||
+        ![...rows.slice(12, 19), ...rows.slice(20, 27)].every(row =>
+          shape(row, [[8, 48]]) || shape(row, sixIndented))) return;
+    const entryGrid = (body: RuledCell[][]) => render([cellText(rows[7]), ...body.map(row => pad(row, 6))], 6);
+    const parts = [...intro, entryGrid(rows.slice(8, 11)), rows[11][0].text,
+      entryGrid(rows.slice(12, 19)), rows[19][0].text, entryGrid(rows.slice(20, 27))];
+    return { end: table.end, markdown: parts.join('\n\n'), recovered: false };
+  }
+
+  if (rows.length === 27 && table.boundaries.join() === '1,2,3,4,5,6,7,8,11,12,13') {
+    const intro = gasOrganizationIntro(rows);
+    if (!intro || !shape(rows[7], six) || rows[7][0].text.trim() !== '保安統括者等の区分' ||
+        !rows.slice(8, 13).every(row => shape(row, six) || shape(row, [[4, 48]])) ||
+        !rows.slice(13).every(row => shape(row, detail) || shape(row, detailMargin) || shape(row, detailLabel)) ||
+        !rows.slice(13).some(row => row.some(cell => cell.text.trim() === '保安主任者')) ||
+        !rows.slice(13).some(row => row.some(cell => cell.text.trim() === '保安係員'))) return;
+    const tail = readGasOrganizationTail(words, table.end);
+    if (!tail) return;
+    const detailHeader = [rows[7][0].text, '', '', ...cellText(rows[7]).slice(1)];
+    return { end: tail.end, markdown: [...intro,
+      render([cellText(rows[7]), ...rows.slice(8, 13).map(row => pad(row, 6))], 6),
+      render([detailHeader, ...rows.slice(13).map(row => pad(row, 8)), cellText(tail.row)], 8)].join('\n\n'),
+    recovered: false };
+  }
+
+  const hasHeader = rows.length === 13 && table.boundaries.join() === '1' && shape(rows[0], six) &&
+    rows[0][0].text.trim() === '保安統括者等の区分';
+  const body = hasHeader ? rows.slice(1) : rows;
+  if ((!hasHeader && (rows.length !== 12 || table.boundaries.length !== 0)) ||
+      !body.every(row => shape(row, detail) || shape(row, detailMargin) || shape(row, detailLabel)) ||
+      !body.some(row => row.some(cell => cell.text.trim() === '保安主任者')) ||
+      !body.some(row => row.some(cell => cell.text.trim() === '保安係員'))) return;
+  const tail = readGasOrganizationTail(words, table.end);
+  if (!tail) return;
+  const detailHeader = hasHeader
+    ? [rows[0][0].text, '', '', ...cellText(rows[0]).slice(1)]
+    : ['保安統括者等の区分', '', '', '職名', '氏名', '免状の種類', '選任年月日', '講習受講年月'];
+  return { end: tail.end, markdown: render([detailHeader, ...body.map(row => pad(row, 8)), cellText(tail.row)], 8),
+    recovered: false };
 }
 
 function readContainerInspectionOfficeForm(words: number[], start: number): RuledTableResult | undefined {
@@ -2909,6 +3174,117 @@ function readContainerInspectionOfficeForm(words: number[], start: number): Rule
     markdown: renderMarkdownTable(reconstructed.grid, reconstructed.columnCount),
     recovered: table.firstRecoveredRow !== undefined,
   };
+}
+
+function readTowerVesselEquipmentList(words: number[], start: number): RuledTableResult | undefined {
+  const table = readRuledRows(words, start);
+  if (!table?.extended || table.firstRecoveredRow !== undefined || table.rows.length !== 15 ||
+      table.boundaries.join() !== '1,11,13,15') return;
+  const rows = table.rows;
+  const margin = (row: RuledCell[]) => row.length === 1 && row[0].left === 0 && row[0].right === 8;
+  const bodySpans = [[12, 28], [32, 44], [48, 64], [68, 80], [84, 96], [100, 112], [116, 128],
+    [132, 144], [148, 160], [164, 176], [180, 192], [196, 208], [212, 224], [228, 240],
+    [244, 256], [260, 272], [276, 288], [292, 304], [308, 336]] as const;
+  const bodyShape = (row: RuledCell[]) => row.length === bodySpans.length + 1 && margin(row.slice(0, 1)) &&
+    row.slice(1).every((cell, index) => cell.left === bodySpans[index][0] && cell.right === bodySpans[index][1]);
+  const cellText = (row: RuledCell[], left: number, right: number) =>
+    row.find(cell => cell.left === left && cell.right === right)?.text.trim() ?? '';
+  const expectedHeaderText: Array<readonly [number, number, number, string]> = [
+    [1, 260, 304, '高圧ガス・ガス設備'],
+    [2, 84, 112, '材質'], [2, 116, 144, '使用肉厚'], [2, 148, 176, '必要肉厚'],
+    [2, 196, 224, '圧力'], [2, 228, 256, '温度'], [3, 260, 304, '及び検査の区分'],
+    [4, 12, 28, '機器名称'], [4, 32, 44, '型式'], [4, 48, 64, '主要寸法'],
+    [4, 68, 80, '内容積'], [4, 180, 192, '内容物'], [4, 308, 336, '備考'],
+    [5, 260, 288, '高圧ガス設備'], [6, 292, 304, 'ガス'],
+    [7, 84, 96, '胴'], [7, 100, 112, '鏡'], [7, 116, 128, '胴'], [7, 132, 144, '鏡'],
+    [7, 148, 160, '胴'], [7, 164, 176, '鏡'], [7, 196, 208, '設計'], [7, 212, 224, '常用'],
+    [7, 228, 240, '設計'], [7, 244, 256, '常用'], [8, 48, 64, '（㎜）'], [8, 68, 80, '(ｍ3)'],
+    [8, 260, 272, '特定'], [8, 276, 288, '認定'], [8, 292, 304, '設備'],
+  ];
+  for (let rowIndex = 1; rowIndex <= 8; rowIndex++) {
+    const expected = expectedHeaderText.filter(([index]) => index === rowIndex);
+    const actual = rows[rowIndex].filter(cell => cell.text.trim());
+    if (actual.length !== expected.length || actual.some(cell => !expected.some(([, left, right, text]) =>
+        cell.left === left && cell.right === right && cell.text.trim() === text))) return;
+  }
+  if (!margin(rows[0]) || !margin(rows[10]) || !margin(rows[12]) || !margin(rows[14]) ||
+      !bodyShape(rows[9]) || rows[9].some(cell => cell.text.trim()) ||
+      !bodyShape(rows[11]) || !bodyShape(rows[13]) ||
+      cellText(rows[1], 260, 304) !== '高圧ガス・ガス設備' ||
+      cellText(rows[2], 84, 112) !== '材質' || cellText(rows[2], 116, 144) !== '使用肉厚' ||
+      cellText(rows[2], 148, 176) !== '必要肉厚' || cellText(rows[2], 196, 224) !== '圧力' ||
+      cellText(rows[2], 228, 256) !== '温度' || cellText(rows[3], 260, 304) !== '及び検査の区分' ||
+      cellText(rows[4], 12, 28) !== '機器名称' || cellText(rows[4], 32, 44) !== '型式' ||
+      cellText(rows[4], 48, 64) !== '主要寸法' || cellText(rows[4], 68, 80) !== '内容積' ||
+      cellText(rows[4], 180, 192) !== '内容物' || cellText(rows[4], 308, 336) !== '備考' ||
+      cellText(rows[5], 260, 288) !== '高圧ガス設備' || cellText(rows[6], 292, 304) !== 'ガス' ||
+      cellText(rows[7], 84, 96) !== '胴' || cellText(rows[7], 100, 112) !== '鏡' ||
+      cellText(rows[7], 116, 128) !== '胴' || cellText(rows[7], 132, 144) !== '鏡' ||
+      cellText(rows[7], 148, 160) !== '胴' || cellText(rows[7], 164, 176) !== '鏡' ||
+      cellText(rows[7], 196, 208) !== '設計' || cellText(rows[7], 212, 224) !== '常用' ||
+      cellText(rows[7], 228, 240) !== '設計' || cellText(rows[7], 244, 256) !== '常用' ||
+      cellText(rows[8], 48, 64) !== '（㎜）' || cellText(rows[8], 68, 80) !== '(ｍ3)' ||
+      cellText(rows[8], 260, 272) !== '特定' || cellText(rows[8], 276, 288) !== '認定' ||
+      cellText(rows[8], 292, 304) !== '設備') return;
+
+  const equipment = '高圧ガス・ガス設備及び検査の区分：高圧ガス設備';
+  const header = ['機器名称', '型式', '主要寸法（㎜）', '内容積（ｍ3）', '材質・胴', '材質・鏡',
+    '使用肉厚・胴', '使用肉厚・鏡', '必要肉厚・胴', '必要肉厚・鏡', '内容物', '圧力・設計',
+    '圧力・常用', '温度・設計', '温度・常用', `${equipment}・特定`, `${equipment}・認定`,
+    '高圧ガス・ガス設備及び検査の区分：ガス設備', '備考'];
+  const body = [rows[11], rows[13]].map(row => row.slice(1).map(cell => cell.text.trim()));
+  const grid = [header, ...body];
+  return { end: table.end, markdown: renderMarkdownTable(grid.map(row => row.map(escapeTableCell)), header.length), recovered: false };
+}
+
+function readContainerInspectionRequiredDocuments(words: number[], start: number): RuledTableResult | undefined {
+  const table = readRuledRows(words, start);
+  if (!table?.extended || table.firstRecoveredRow !== undefined || table.rows.length !== 33 ||
+      table.boundaries.join() !== '1,3,28,33') return;
+  const shape = (row: RuledCell[], numberLeft: number, documentLeft: number) =>
+    row.length === 4 && row[0].left === 0 && row[0].right === 8 &&
+    row[1].left === numberLeft && row[1].right === numberLeft + (numberLeft === 12 ? 4 : 6) &&
+    row[2].left === documentLeft && row[2].right === 92 && row[3].left === 96 && row[3].right === 172;
+  const margin = (row: RuledCell[]) => row.length === 1 && row[0].left === 0 && row[0].right === 8;
+  const rows = table.rows;
+  if (!margin(rows[0]) || !shape(rows[1], 12, 20) || !margin(rows[2]) ||
+      !rows.slice(3, 28).every(row => shape(row, 16, 26) || margin(row)) ||
+      !rows.slice(28, 32).every(row => shape(row, 12, 20)) || !margin(rows[32]) ||
+      rows[1][1].text.trim() !== '№' || rows[1][2].text.trim() !== '必要となる書類' ||
+      rows[1][3].text.trim() !== '備考' ||
+      !rows[3][3].text.trim().startsWith('1 超低温容器以外の容器再検査設備') ||
+      !rows[9][3].text.trim().startsWith('2 超低温容器の容器再検査設備') ||
+      !rows[28][3].text.trim().startsWith('登録更新の申請にあっては、現容器検査所') ||
+      rows[29][2].text.trim() !== '容器検査所登録票') return;
+
+  const collectSection = (source: RuledCell[][]) => {
+    const entries: Array<{ number: string; document: string[]; remarks: string[] }> = [];
+    let pendingRemarks: string[] = [];
+    for (const row of source) {
+      const number = row[1]?.text.trim() ?? '';
+      const document = row[2]?.text.trim() ?? '';
+      const remark = row[3]?.text.trim() ?? '';
+      if (number) {
+        entries.push({ number, document: document ? [document] : [],
+          remarks: [...pendingRemarks, ...(remark ? [remark] : [])] });
+        pendingRemarks = [];
+      } else if (entries.length) {
+        if (document) entries.at(-1)!.document.push(document);
+        if (remark) entries.at(-1)!.remarks.push(remark);
+      } else if (remark) pendingRemarks.push(remark);
+    }
+    return entries;
+  };
+  const entries = [...collectSection(rows.slice(3, 28)), ...collectSection(rows.slice(28, 32))];
+  if (entries.map(entry => entry.number).join() !== '(4),(5),(6),(7),(8),(9),(10),４' ||
+      !entries[0].document.join('').includes('容器再検査設備の仕様書、構造図等') ||
+      !entries[0].remarks.join('').includes('超低温容器以外の容器再検査設備') ||
+      !entries[1].document.join('').includes('残ガス回収のための設備の仕様書') ||
+      !entries[7].document.join('').includes('容器検査所登録票')) return;
+  const grid = [['No.', '必要となる書類', '備考'], ...entries.map(entry => [
+    entry.number, entry.document.join('\n'), entry.remarks.join('\n'),
+  ])];
+  return { end: table.end, markdown: renderMarkdownTable(grid.map(row => row.map(escapeTableCell)), 3), recovered: false };
 }
 
 function readVoteTotals(words: number[], start: number): RuledTableResult | undefined {
@@ -3630,14 +4006,18 @@ export function readRuledTable(words: number[], start: number, options?: RuledTa
   if (checklist) return checklist;
   const applicant = readApplicantBlocks(words, start);
   if (applicant) return applicant;
-  const gasChangePermit = readGasChangePermitForm(words, start);
-  if (gasChangePermit) return gasChangePermit;
-  const gasCompletion = readGasCompletionInspectionForm(words, start);
-  if (gasCompletion) return gasCompletion;
-  const gasNotice = readGasPreventionRulesNotice(words, start);
-  if (gasNotice) return gasNotice;
-  const gasOfficerNotice = readGasOfficerAppointmentNotice(words, start);
-  if (gasOfficerNotice) return gasOfficerNotice;
+  const gasDisqualification = readGasDisqualificationBlock(words, start);
+  if (gasDisqualification) return gasDisqualification;
+  const accidentNotice = readAccidentNoticeForm(words, start);
+  if (accidentNotice) return accidentNotice;
+  const gasForm = readGasForm(words, start);
+  if (gasForm) return gasForm;
+  const organizationChart = readGasOrganizationChart(words, start);
+  if (organizationChart) return organizationChart;
+  const towerVesselEquipmentList = readTowerVesselEquipmentList(words, start);
+  if (towerVesselEquipmentList) return towerVesselEquipmentList;
+  const containerDocuments = readContainerInspectionRequiredDocuments(words, start);
+  if (containerDocuments) return containerDocuments;
   const containerOffice = readContainerInspectionOfficeForm(words, start);
   if (containerOffice) return containerOffice;
   const voteTotals = readVoteTotals(words, start);
@@ -3763,6 +4143,7 @@ export function readRuledTable(words: number[], start: number, options?: RuledTa
     }
   }
   const gridBoundaries = mergedBands ? [] : table.boundaries;
+  if (!mergedBands) rows = normalizeGasQualificationMatrix(rows, gridBoundaries) ?? rows;
   joinVerticalLabels(rows, gridBoundaries);
   let reconstructed = reconstructGrid(rows, table.extended, gridBoundaries);
   let end = table.end;

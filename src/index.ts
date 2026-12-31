@@ -29,9 +29,9 @@ export function convertJtd(input: Uint8Array, options?: { imagePath?: (image: Jt
   const words = textUnits(parts);
   const warnings: string[] = [];
   const notices: string[] = [];
-  const { images, imagePaths } = options?.imagePath
+  const { images, imagePaths, referenceIds } = options?.imagePath
     ? extractImages(file, image => options.imagePath!(image), warnings)
-    : { images: [], imagePaths: new Map<number, string>() };
+    : { images: [], imagePaths: new Map<number, string>(), referenceIds: new Map<number, number | undefined>() };
   const parcelUnits = new Map<number, string>();
   const figureLines = readFigureLines(file, words, notices, warnings, parcelUnits);
   const { appended, table, located } = renderTextBoxes(file, words, warnings);
@@ -48,7 +48,8 @@ export function convertJtd(input: Uint8Array, options?: { imagePath?: (image: Jt
     locatedBoxes: located,
   }) + appended;
   for (const image of images) {
-    if (!linkedImageIds.has(image.index)) {
+    const referenceId = referenceIds.get(image.index);
+    if (referenceId === undefined || !linkedImageIds.has(referenceId)) {
       warnings.push(`Embedding ${image.index + 1} was extracted but has no Markdown link.`);
     }
   }
