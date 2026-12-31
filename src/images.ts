@@ -9,13 +9,14 @@ const IMAGE_FORMATS = [
 
 function readEmbeddedImage(index: number, bytes: Buffer): JtdImage | undefined {
   for (const format of IMAGE_FORMATS) {
-    const offset = bytes.indexOf(format.start, 4);
-    if (offset === -1) continue;
-    const length = bytes.readUInt32LE(offset - 4);
-    if (length < format.start.length + format.end.length || length > bytes.length - offset) continue;
-    const end = offset + length;
-    if (!bytes.subarray(end - format.end.length, end).equals(format.end)) continue;
-    return { index, extension: format.extension, data: bytes.subarray(offset, end) };
+    for (let offset = bytes.indexOf(format.start, 4); offset !== -1;
+         offset = bytes.indexOf(format.start, offset + 1)) {
+      const length = bytes.readUInt32LE(offset - 4);
+      if (length < format.start.length + format.end.length || length > bytes.length - offset) continue;
+      const end = offset + length;
+      if (!bytes.subarray(end - format.end.length, end).equals(format.end)) continue;
+      return { index, extension: format.extension, data: bytes.subarray(offset, end) };
+    }
   }
 }
 

@@ -32,17 +32,26 @@ export function convertJtd(input: Uint8Array, options?: { imagePath?: (image: Jt
   const { images, imagePaths } = options?.imagePath
     ? extractImages(file, image => options.imagePath!(image), warnings)
     : { images: [], imagePaths: new Map<number, string>() };
-  const figureLines = readFigureLines(file, words, notices, warnings);
+  const parcelUnits = new Map<number, string>();
+  const figureLines = readFigureLines(file, words, notices, warnings, parcelUnits);
   const { appended, table, located } = renderTextBoxes(file, words, warnings);
+  const linkedImageIds = new Set<number>();
   let markdown = renderMarkdown(words, {
     styles: readCharacterStyles(parts, words.length),
     imagePaths,
+    linkedImageIds,
     figureLines,
+    parcelUnits,
     notes: readNotes(file),
     warnings,
     table,
     locatedBoxes: located,
   }) + appended;
+  for (const image of images) {
+    if (!linkedImageIds.has(image.index)) {
+      warnings.push(`Embedding ${image.index + 1} was extracted but has no Markdown link.`);
+    }
+  }
   if (located?.size) {
     warnings.push('Text boxes with skipped body references are appended at the end.');
     markdown += '\n' + [...located.values()].join('\n\n') + '\n';

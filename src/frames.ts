@@ -48,7 +48,31 @@ function horizontalStrokes(file: ReturnType<typeof CFB.read>, frames: Map<number
   return strokes;
 }
 
-export function readFigureLines(file: ReturnType<typeof CFB.read>, words: number[], notices: string[], warnings: string[]): Set<number> {
+// This parcel annotation is a text record flanked by two bracket paths.
+function parcelUnit(file: ReturnType<typeof CFB.read>, frame: Buffer, vectors: Buffer): string | undefined {
+  const index = CFB.find(file, '/FigureData/main_data/FDMIndex')?.content;
+  if (!index || index.length !== 108) return;
+  const data = Buffer.from(index);
+  const ordinal = frame.readUInt32BE(10);
+  if (data.readUInt32BE(16) !== 4 || ordinal < 1 || ordinal > 4) return;
+  const entry = 20 + (ordinal - 1) * 22;
+  if (data.readUInt16BE(entry + 4) !== 0x0b00) return;
+  const offset = data.readUInt32BE(entry);
+  const record = vectors.subarray(offset, offset + 468);
+  if (record.length !== 468 || record.readUInt32BE(0) !== 0x01000b60 ||
+      record.readUInt16BE(4) !== record.length || record.readUInt16BE(6) !== 3 ||
+      record.readUInt32BE(60) !== 0x06600032 || record.readUInt32BE(110) !== 0x06600032 ||
+      record.readUInt16BE(160) !== 0x1460) return;
+  const [left, top, right, bottom] = [20, 24, 28, 32].map(position => record.readInt32BE(position));
+  if (![left, right, top, bottom].every((value, i) => value === data.readInt32BE(entry + 6 + i * 4)) ||
+      Math.round((right - left) * 2.5) !== frame.readUInt32BE(34) ||
+      Math.round((bottom - top) * 2.5) !== frame.readUInt32BE(38)) return;
+  const text = record.subarray(388, 406);
+  if (!text.equals(Buffer.from('000720780000000d815e003100300061000d', 'hex'))) return;
+  return '／10a';
+}
+
+export function readFigureLines(file: ReturnType<typeof CFB.read>, words: number[], notices: string[], warnings: string[], parcelUnits: Map<number, string>): Set<number> {
   const vectors = CFB.find(file, '/FigureData/main_data/FDMVector')?.content;
   const lines = new Set<number>();
   if (!vectors?.length) return lines;
@@ -70,7 +94,11 @@ export function readFigureLines(file: ReturnType<typeof CFB.read>, words: number
     const id = words[i + 8] + words[i + 9] * 65536;
     if (!figures.has(id)) continue;
     if (strokes.has(id)) lines.add(i);
-    else omitted.add(id);
+    else {
+      omitted.add(id);
+      const unit = parcelUnit(file, figures.get(id)!, data);
+      if (unit) parcelUnits.set(i, unit);
+    }
   }
   if (omitted.size) {
     const ids = [...omitted].join(', ');

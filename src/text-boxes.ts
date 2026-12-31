@@ -17,7 +17,7 @@ interface TextFrame {
 function readTextFrames(file: ReturnType<typeof CFB.read>): TextFrame[] {
   const frames: TextFrame[] = [];
   for (const record of frameRecords(file)) {
-    if (record.readUInt16BE(8) !== 2 || record.length < 42) continue;
+    if (record.length < 42 || record.readUInt16BE(8) !== 2) continue;
     frames.push({
       index: record.readUInt32BE(4),
       x: record.readInt32BE(26),
@@ -29,22 +29,43 @@ function readTextFrames(file: ReturnType<typeof CFB.read>): TextFrame[] {
   return frames;
 }
 
-function extractBoxTexts(file: ReturnType<typeof CFB.read>): { boxes: string[]; sparse: boolean } {
+function extractBoxTexts(file: ReturnType<typeof CFB.read>): {
+  boxes: string[]; sparse: boolean; parentReferencesChildren: boolean;
+} {
   const entry = CFB.find(file, '/LayoutBoxText');
-  if (!entry?.content) return { boxes: [], sparse: false };
+  if (!entry?.content) return { boxes: [], sparse: false, parentReferencesChildren: false };
   const parts = unpack(Buffer.from(entry.content), { sparseIds: true });
-  const boxes = Array.from(parts, part => {
+  const sparse = parts.filter(Boolean).length !== parts.length;
+  let parentReferencesChildren = false;
+  const boxes = Array.from(parts, (part, index) => {
     if (!part || !signature(part, 'TextV.01')) return '';
-    return renderPlainText(textUnits([part])).trim();
+    const words = textUnits([part]);
+    if (index === 0 && !sparse && parts.length >= 3) {
+      parentReferencesChildren = referencesEveryChild(words, parts.length);
+    }
+    return renderPlainText(words).trim();
   });
-  return { boxes, sparse: parts.filter(Boolean).length !== parts.length };
+  return { boxes, sparse, parentReferencesChildren };
 }
 
+function referencesEveryChild(words: number[], partCount: number): boolean {
+  const children = new Set<number>();
+  for (let offset = 0; offset < words.length; offset++) {
+    if (!isEmbeddedReference(words, offset)) continue;
+    const id = words[offset + 8] + words[offset + 9] * 65536;
+    if (id === 0 || id >= partCount || children.has(id)) return false;
+    children.add(id);
+  }
+  return children.size === partCount - 1;
+}
+
+// The caller verifies that frame IDs match the text part IDs one-to-one.
 // Only recognize a complete grid of non-overlapping boxes inside one empty frame.
 function renderBoxGrid(texts: string[], frames: TextFrame[]): { markdown: string; fillsFrame: boolean } | undefined {
   if (texts.length < 3 || texts.length !== frames.length || texts[0] !== '') return;
-  const parent = frames[0];
-  const cells = frames.slice(1).map((frame, index) => ({ ...frame, text: texts[index + 1] }));
+  const parent = frames.find(frame => frame.index === 0)!;
+  const cells = frames.filter(frame => frame.index !== 0)
+    .map(frame => ({ ...frame, text: texts[frame.index] }));
   if (cells.some(cell => !cell.width || !cell.height || cell.x < 0 || cell.y < 0 ||
       cell.x + cell.width > parent.width || cell.y + cell.height > parent.height)) return;
   const xs = [...new Set(cells.flatMap(cell => [cell.x, cell.x + cell.width]))].sort((a, b) => a - b);
@@ -71,7 +92,7 @@ function renderBoxGrid(texts: string[], frames: TextFrame[]): { markdown: string
   return { markdown: renderMarkdownTable(rows, rows[0].length) + '\n', fillsFrame };
 }
 
-function locateSparseBoxes(
+function locateReferencedBoxes(
   boxes: string[], frames: TextFrame[], words: number[],
 ): Map<number, string> | undefined {
   const frameIds = new Set(frames.map(frame => frame.index));
@@ -101,31 +122,34 @@ export function renderTextBoxes(
   warnings: string[],
 ): { appended: string; table?: { offset: number; markdown: string }; located?: Map<number, string> } {
   try {
-    const { boxes, sparse } = extractBoxTexts(file);
+    const { boxes, sparse, parentReferencesChildren } = extractBoxTexts(file);
     if (!boxes.some(Boolean)) return { appended: '' };
 
     const frames = readTextFrames(file);
-    if (sparse && !CFB.find(file, '/EmbedItems/EmbeddingInfo')) {
-      const located = locateSparseBoxes(boxes, frames, words);
+    const matchingIds = frames.length === boxes.length &&
+      frames.every(frame => frame.index < boxes.length) &&
+      new Set(frames.map(frame => frame.index)).size === frames.length;
+    const hasEmbeddedItems = !!CFB.find(file, '/EmbedItems/EmbeddingInfo');
+    if ((sparse || matchingIds) && !hasEmbeddedItems) {
+      const located = locateReferencedBoxes(boxes, frames, words);
       if (located) return { appended: '', located };
     }
-    const grid = sparse ? undefined : renderBoxGrid(boxes, frames);
+    const grid = matchingIds && parentReferencesChildren ? renderBoxGrid(boxes, frames) : undefined;
     if (!grid) {
       const appended = '\n' + boxes.filter(Boolean).map(escapeMarkdownText).join('\n\n') + '\n';
-      const order = sparse ? 'part ID order' : 'storage order';
-      warnings.push(`Text boxes are appended in ${order}; their original position and table structure are not preserved.`);
+      warnings.push('Text boxes are appended in part ID order; their original position and table structure are not preserved.');
+      if (!sparse && !matchingIds) {
+        warnings.push('Text box frame IDs do not match text part IDs; the texts could not be assigned to cells.');
+      }
       return { appended };
     }
 
     if (!grid.fillsFrame) {
       warnings.push('The text box grid does not cover the frame; check the outer rows and columns.');
     }
-    if (!frames.every((frame, index) => frame.index === index)) {
-      warnings.push('Text box frame order is uncertain; check the assignment of text to cells.');
-    }
     const offset = findOnlyEmbeddedReference(words);
     const inlineOffset = offset !== undefined && words[offset + 8] === 0 && words[offset + 9] === 0 &&
-      !CFB.find(file, '/EmbedItems/EmbeddingInfo') ? offset : undefined;
+      !hasEmbeddedItems ? offset : undefined;
     if (inlineOffset === undefined) {
       warnings.push('A text box table was appended at the end because its body reference could not be identified.');
       return { appended: '\n' + grid.markdown };
