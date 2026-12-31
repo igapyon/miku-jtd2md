@@ -2,7 +2,7 @@ import { escapeMarkdownText } from './markdown-text.js';
 import { isTextFieldEnd, readCommentReference, readParagraphAttributes, readRuby, readVisibilityChange } from './text-records.js';
 import { isHyperlinkStart, readHyperlink } from './hyperlink.js';
 import { isEmbeddedReference } from './embedded-reference.js';
-import { ruledHeadingEnd, isEmptyRuledBoundary, isRecoverableRuledCell, isRuledCell, isRuledParagraph, readRuledTable, standaloneRuledLineCell } from './ruled-table.js';
+import { readParallelReasonTable, parallelHeadingDividers, gridAfterLabelWrap, ruledHeadingEnd, isEmptyRuledBoundary, isRecoverableRuledCell, isRuledCell, isRuledParagraph, readRuledTable, readContentsTable, readFormsIndex, standaloneRuledLineCell } from './ruled-table.js';
 
 function styleTags(flags: number): string[] {
   if (!(flags & 0x80000000)) return [];
@@ -25,7 +25,9 @@ interface RenderOptions {
   warnings?: string[];
   styles?: readonly number[];
   figureLines?: ReadonlySet<number>;
+  parcelUnits?: ReadonlyMap<number, string>;
   imagePaths?: ReadonlyMap<number, string>;
+  linkedImageIds?: Set<number>;
   notes?: ReadonlyMap<number, string>;
   locatedBoxes?: Map<number, string>;
   table?: { offset: number; markdown: string };
@@ -40,7 +42,7 @@ export function renderPlainText(words: number[]): string {
 }
 
 function renderText(words: number[], {
-  escapeMarkdown = true, styles, imagePaths, figureLines, notes, table, warnings, locatedBoxes,
+  escapeMarkdown = true, styles, imagePaths, linkedImageIds, figureLines, parcelUnits, notes, table, warnings, locatedBoxes,
 }: RenderOptions): string {
   let out = '', hide = false;
   let prefix = '';
@@ -50,6 +52,7 @@ function renderText(words: number[], {
   let recoveredRuledCell = false;
   let standaloneCell: number | undefined;
   let headingEnd = 0;
+  let headingDividers: Map<number, string> | undefined;
   const usedNotes = new Map<number, string>();
   let openTags: string[] = [];
   function flushPrefix() {
@@ -75,7 +78,15 @@ function renderText(words: number[], {
         i = comment.end - 1;
         continue;
       }
-      const box = locatedBoxes?.get(i);
+      let box = locatedBoxes?.get(i);
+      if (!hide && box !== undefined) {
+        const grid = gridAfterLabelWrap(words, i);
+        if (grid !== undefined && !locatedBoxes?.has(grid)) {
+          locatedBoxes?.delete(i);
+          locatedBoxes?.set(grid, box);
+          box = undefined;
+        }
+      }
       if (box !== undefined) {
         closeStyles();
         out += `\n\u0005${box.replaceAll('\n', '\u0007')}\u0006\n`;
@@ -87,8 +98,10 @@ function renderText(words: number[], {
         closeStyles();
         out += out.endsWith('───') ? '　───' : '───';
       } else if (escapeMarkdown && isEmbeddedReference(words, i)) {
-        const path = imagePaths?.get(words[i+8]);
+        const id = words[i + 8] + words[i + 9] * 65536;
+        const path = imagePaths?.get(id);
         if (path) {
+          linkedImageIds?.add(id);
           closeStyles();
           out += `\u0005![](${path})\u0006`;
         }
@@ -135,16 +148,41 @@ function renderText(words: number[], {
         i += len - 1;
         continue;
       }
-      if (escapeMarkdown && isRuledParagraph(words, i)) {
+      const divider = headingDividers?.get(i);
+      if (!hide && divider !== undefined) {
+        closeStyles();
+        out += divider;
+      }
+      const contents = escapeMarkdown && !hide ? readContentsTable(words, i) : undefined;
+      if (escapeMarkdown && (contents || isRuledParagraph(words, i))) {
         headingEnd = ruledHeadingEnd(words, i) ?? headingEnd;
-        const table = readRuledTable(words, i);
-        if (table) {
+        const hasObjectOutput = (offset: number) =>
+          !!(locatedBoxes?.has(offset) || table?.offset === offset || figureLines?.has(offset) ||
+            imagePaths?.has(words[offset + 8] + words[offset + 9] * 65536));
+        const ruledTable = contents ?? (hide ? undefined : readParallelReasonTable(words, i, hasObjectOutput)) ??
+          readRuledTable(words, i, hide ? undefined : {
+            locatedBoxes,
+            hasObjectOutput,
+            parcelUnits,
+            renderCell: (begin, end) => renderMarkdown(words.slice(begin, end), {
+              styles: styles?.slice(begin, end),
+            }).trim().replaceAll('|', '&#124;'),
+          });
+        if (ruledTable) {
           closeStyles();
-          if (table.recovered) recoveredRuledCell = true;
-          out += `\n\u0005${table.markdown.replaceAll('\n', '\u0007')}\u0006\n`;
-          i = table.end - 1;
+          if (ruledTable.recovered) recoveredRuledCell = true;
+          out += `\n\u0005${ruledTable.markdown.replaceAll('\n', '\u0007')}\u0006\n`;
+          if (ruledTable.noteOffset !== undefined) {
+            const note = locatedBoxes?.get(ruledTable.noteOffset);
+            if (note !== undefined) {
+              out += `\n\u0005${note.replaceAll('\n', '\u0007')}\u0006\n`;
+              locatedBoxes?.delete(ruledTable.noteOffset);
+            }
+          }
+          i = ruledTable.end - 1;
           continue;
         }
+        headingDividers = parallelHeadingDividers(words, i, hasObjectOutput) ?? headingDividers;
       }
       if (escapeMarkdown && i >= headingEnd && isRuledCell(words, i) && i !== standaloneCell && !isEmptyRuledBoundary(words, i)) {
         unrenderedRuledSpans++;
@@ -176,6 +214,16 @@ function renderText(words: number[], {
       continue;
     }
     if(hide) continue;
+    if (escapeMarkdown && c === 0x9801) {
+      const index = readFormsIndex(words, i);
+      if (index) {
+        closeStyles();
+        out += `\n\u0005${index.markdown.replaceAll('\n', '\u0007')}\u0006\n`;
+        i = index.end - 1;
+        continue;
+      }
+    }
+
     if (c === 10 || c === 14 || c === 12) {
       closeStyles();
       out += escapeMarkdown ? String.fromCharCode(c) : '\n';
